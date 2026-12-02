@@ -1,0 +1,17 @@
+# Private research: scraped pages, measurements on private history, contest notes. Never commit.
+research/
+
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Local secret references (fnox). Never commit.
+fnox.toml
+fnox.local.toml
+.fnox.toml
+.fnox.local.toml
+
+# echtpy's own store and log for this repo hold real private history. Anchored, so demo/.echtpy/ is kept.
+/.echtpy/
+/.echtpy-log/

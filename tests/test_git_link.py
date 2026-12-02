@@ -1,0 +1,273 @@
+import json
+import os
+import subprocess
+from datetime import datetime, timedelta
+
+import pytest
+
+from echtpy import errors, gittables, linker, project, store
+
+IDENTITY = {"GIT_AUTHOR_NAME": "Test Author", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test Author", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+# Every commit is written at +02:00, so its UTC time is two hours earlier.
+BASE = datetime(2026, 12, 1, 8, 0, 0)
+
+
+def git(repo, *args, when: datetime | None = None) -> str:
+    env = {**os.environ, **IDENTITY}
+    if when:
+        stamp = (when + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+02:00")
+        env |= {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
+    return subprocess.run(["git", *args], cwd=repo, env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def commit(repo, message: str, when: datetime, files: dict[str, str | None]) -> str:
+    """Write (or delete, for None) files and commit them at a UTC time; returns the hash."""
+    for name, text in files.items():
+        if text is None:
+            git(repo, "rm", "-q", name)
+        else:
+            (repo / name).write_text(text, encoding="utf-8")
+            git(repo, "add", name)
+    git(repo, "commit", "-q", "-m", message, when=when)
+    return git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def env(tmp_path):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    proj = project.resolve(repo=repo, store=tmp_path / "store", log=tmp_path / "log",
+                           transcripts=tmp_path / "claude" / "projects", recorded_root=repo)
+    con = store.open_staging(store.new_build(proj.store))
+    yield repo, proj, con
+    con.close()
+
+
+def rows(con, sql):
+    cur = con.execute(sql)
+    names = [d[0] for d in cur.description]
+    return [dict(zip(names, r)) for r in cur.fetchall()]
+
+
+# --- git tables ---------------------------------------------------------------
+
+def test_empty_repo(env):
+    repo, proj, con = env
+    gittables.load(con, proj)
+    assert con.execute("SELECT count(*) FROM commits").fetchone()[0] == 0
+    assert con.execute("SELECT count(*) FROM commit_files").fetchone()[0] == 0
+
+
+def test_commits_and_files(env):
+    repo, proj, con = env
+    c1 = commit(repo, "add files", BASE, {"calc.py": "a\nb\n", "café.py": "x\n"})
+    c2 = commit(repo, "change calc\n\nWhy it changed.\n\n"
+                "Claude-Session: https://claude.ai/code/session_AbC123\n"
+                "Co-Authored-By: Helper <helper@example.invalid>",
+                BASE + timedelta(hours=1), {"calc.py": "a\nB\nc\n", "café.py": "x\ny\n"})
+    c3 = commit(repo, "remove calc", BASE + timedelta(hours=2), {"calc.py": None})
+    gittables.load(con, proj)
+
+    commits = {r["hash"]: r for r in rows(con, "SELECT * FROM commits")}
+    assert set(commits) == {c1, c2, c3}
+    first, second = commits[c1], commits[c2]
+    assert first["short"] == c1[:7]
+    assert first["author_name"] == "Test Author" and first["author_email"] == "test@example.invalid"
+    assert first["committed_at"] == BASE and first["authored_at"] == BASE
+    assert first["parents"] == [] and first["is_merge"] is False
+    assert first["claude_session"] is None and first["has_coauthor"] is False and first["body"] is None
+    assert second["subject"] == "change calc"
+    assert second["body"].startswith("Why it changed.")
+    assert second["claude_session"] == "https://claude.ai/code/session_AbC123"
+    assert second["has_coauthor"] is True
+    assert second["parents"] == [c1]
+
+    files = {(r["hash"], r["file"]): (r["status"], r["additions"], r["deletions"])
+             for r in rows(con, "SELECT * FROM commit_files")}
+    assert files == {
+        (c1, "calc.py"): ("A", 2, 0), (c1, "café.py"): ("A", 1, 0),
+        (c2, "calc.py"): ("M", 2, 1), (c2, "café.py"): ("M", 1, 0),
+        (c3, "calc.py"): ("D", 0, 3),
+    }
+
+
+def test_merge_commit(env):
+    repo, proj, con = env
+    base = commit(repo, "base", BASE, {"a.txt": "a\n"})
+    git(repo, "checkout", "-q", "-b", "side")
+    side = commit(repo, "side", BASE + timedelta(hours=1), {"s.txt": "s\n"})
+    git(repo, "checkout", "-q", "main")
+    main = commit(repo, "main", BASE + timedelta(hours=2), {"m.txt": "m\n"})
+    git(repo, "merge", "-q", "--no-edit", "side", when=BASE + timedelta(hours=3))
+    merge = git(repo, "rev-parse", "HEAD")
+    gittables.load(con, proj)
+
+    commits = {r["hash"]: r for r in rows(con, "SELECT hash, parents, is_merge FROM commits")}
+    assert set(commits) == {base, side, main, merge}
+    assert commits[merge]["is_merge"] is True and commits[merge]["parents"] == [main, side]
+    assert commits[side]["is_merge"] is False
+    # A merge lists no files of its own: the lines came from the commits it joins.
+    assert con.execute("SELECT count(*) FROM commit_files WHERE hash = ?", [merge]).fetchone()[0] == 0
+    assert con.execute("SELECT file FROM commit_files WHERE hash = ?", [side]).fetchall() == [("s.txt",)]
+
+
+# --- the commit-to-session rule -----------------------------------------------
+
+def at(minutes: float) -> datetime:
+    return BASE + timedelta(minutes=minutes)
+
+
+def call(cid, session, start, end, *, commit_call=False, hashes=None, tool="Bash", in_repo=True):
+    return {"id": cid, "tool_call_id": cid, "run_id": f"run_{cid}", "session_id": session,
+            "tool_name": tool, "started_at": start, "ended_at": end, "in_repo": in_repo,
+            "is_git_commit": commit_call, "commit_hashes": hashes}
+
+
+@pytest.fixture
+def linked(env):
+    repo, proj, con = env
+    h = {}
+    h["hash"] = commit(repo, "c hash", at(0), {"f.txt": "1\n"})
+    h["commit_win"] = commit(repo, "c commit window", at(10), {"f.txt": "2\n"})
+    h["shell_win"] = commit(repo, "c shell window", at(20), {"f.txt": "3\n"})
+    h["shared"] = commit(repo, "c shared window", at(30), {"f.txt": "4\n"})
+    h["outside"] = commit(repo, "c outside", at(40), {"f.txt": "5\n"})
+    h["continues"] = commit(repo, "c continues\n\nClaude-Session: https://claude.ai/code/session_Xyz9",
+                            at(50), {"f.txt": "6\n"})
+    h["same"] = commit(repo, "c same session\n\nClaude-Session: https://claude.ai/code/session_Same1",
+                       at(60), {"f.txt": "7\n"})
+    h["trailer_only"] = commit(repo, "c trailer only\n\nClaude-Session: https://claude.ai/code/session_Xyz9",
+                               at(70), {"f.txt": "8\n"})
+    h["two_calls"] = commit(repo, "c two calls", at(80), {"f.txt": "9\n"})
+    gittables.load(con, proj)
+
+    store.upsert(con, "sessions", [{"session_id": s, "started_at": at(-60)} for s in ("s1", "s2", "s3")])
+    store.upsert(con, "session_bridges", [{"session_id": "s1", "bridge_id": "cse_Xyz9"},
+                                          {"session_id": "s3", "bridge_id": "cse_Same1"}])
+    store.upsert(con, "tool_calls", [
+        # Rule 1, against a conflicting window in s2.
+        call("t_hash", "s1", at(95), at(95.1), commit_call=True, hashes=[h["hash"][:7]]),
+        call("t_hash_conflict", "s2", at(-0.1), at(0.1)),
+        # Rule 2 wins over a plain shell window in s2.
+        call("t_commit", "s1", at(9.9), at(10.01), commit_call=True),
+        call("t_commit_conflict", "s2", at(9), at(11)),
+        # Rule 3.
+        call("t_shell", "s2", at(19.99), at(20.01)),
+        # Shared by two sessions: no tie.
+        call("t_shared1", "s1", at(29.9), at(30.1)),
+        call("t_shared2", "s2", at(29.95), at(30.05)),
+        # A Read call is not a shell call, and a shell call outside the repo does not count.
+        call("t_read", "s3", at(39), at(41), tool="Read"),
+        call("t_elsewhere", "s1", at(39), at(41), in_repo=False),
+        # Tied to s2; its trailer names s1.
+        call("t_cont", "s2", at(49.99), at(50.01), commit_call=True),
+        # Tied to s3; its trailer names s3 itself.
+        call("t_same", "s3", at(61), at(61.1), commit_call=True, hashes=[h["same"][:10]]),
+        # Two calls, one session: tied, but no single call.
+        call("t_two_a", "s3", at(79.99), at(80.01)),
+        call("t_two_b", "s3", at(79.98), at(80.02)),
+    ])
+    linker.link(con, proj)
+    made = {r["hash"]: r for r in rows(con, "SELECT * FROM commit_sessions")}
+    cont = rows(con, "SELECT * FROM session_continues")
+    return h, made, cont
+
+
+def test_rule_hash_in_output_wins_over_window(linked):
+    h, made, _ = linked
+    assert made[h["hash"]] == {"hash": h["hash"], "session_id": "s1", "rule": "hash_in_output",
+                               "tool_call_id": "t_hash", "run_id": "run_t_hash"}
+
+
+def test_rule_commit_call_window(linked):
+    h, made, _ = linked
+    r = made[h["commit_win"]]
+    assert (r["session_id"], r["rule"], r["tool_call_id"]) == ("s1", "commit_call_window", "t_commit")
+
+
+def test_rule_shell_call_window(linked):
+    h, made, _ = linked
+    r = made[h["shell_win"]]
+    assert (r["session_id"], r["rule"], r["tool_call_id"], r["run_id"]) == \
+        ("s2", "shell_call_window", "t_shell", "run_t_shell")
+
+
+def test_no_tie_when_shared_or_outside(linked):
+    h, made, _ = linked
+    assert h["shared"] not in made
+    assert h["outside"] not in made
+
+
+def test_one_session_two_calls(linked):
+    h, made, _ = linked
+    r = made[h["two_calls"]]
+    assert (r["session_id"], r["rule"], r["tool_call_id"], r["run_id"]) == \
+        ("s3", "shell_call_window", None, None)
+
+
+def test_trailer_gives_continues_not_made(linked):
+    h, made, cont = linked
+    assert made[h["continues"]]["session_id"] == "s2"
+    assert h["trailer_only"] not in made
+    assert cont == [{"session_id": "s2", "earlier_session_id": "s1", "via_commit": h["continues"]}]
+
+
+def test_trailer_to_same_session_gives_nothing(linked):
+    h, made, cont = linked
+    assert made[h["same"]]["session_id"] == "s3" and made[h["same"]]["rule"] == "hash_in_output"
+    assert not [c for c in cont if c["session_id"] == "s3"]
+
+
+# --- errors -------------------------------------------------------------------
+
+def write_log(proj, lines):
+    proj.log.mkdir(parents=True, exist_ok=True)
+    proj.errors_log.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+
+
+def error_line(eid, sha, file="calc.py", line=2, **extra):
+    return json.dumps({
+        "id": eid, "ts": "2026-12-01T12:00:00+02:00", "type": "ZeroDivisionError",
+        "message": "division by zero", "sha": sha, "dirty": False,
+        "frames": [{"file": "main.py", "line": 5, "function": "<module>"},
+                   {"file": file, "line": line, "function": "share"}], **extra})
+
+
+def test_missing_error_log(env):
+    repo, proj, con = env
+    errors.load(con, proj)
+    assert con.execute("SELECT count(*) FROM errors").fetchone()[0] == 0
+
+
+def test_errors_with_blame(env, capsys):
+    repo, proj, con = env
+    first = commit(repo, "calc", BASE, {"calc.py": "def share(a, b):\n    return a / b\n"})
+    second = commit(repo, "main", BASE + timedelta(hours=1),
+                    {"calc.py": "def share(a, b):\n    return a / b\n# end\n", "main.py": "x\n"})
+    write_log(proj, [
+        error_line("err_00000000a1", second),
+        "{not json",
+        error_line("err_00000000a2", "0" * 40),
+        "",
+        error_line("err_00000000a3", second, line=99),
+        json.dumps({"id": "err_00000000a4", "frames": []}),
+    ])
+    errors.load(con, proj)
+    assert "skipped 2 malformed" in capsys.readouterr().err
+
+    got = {r["error_id"]: r for r in rows(con, "SELECT * FROM errors")}
+    assert set(got) == {"err_00000000a1", "err_00000000a2", "err_00000000a3"}
+    e = got["err_00000000a1"]
+    assert e["blame_commit"] == first
+    assert (e["file"], e["line"], e["function"]) == ("calc.py", 2, "share")
+    assert e["occurred_at"] == datetime(2026, 12, 1, 10, 0, 0)
+    assert (e["exc_type"], e["message"], e["git_sha"], e["dirty"]) == \
+        ("ZeroDivisionError", "division by zero", second, False)
+    assert [f["file"] for f in json.loads(e["frames"])] == ["main.py", "calc.py"]
+    assert e["source_line"] == 1
+    assert got["err_00000000a2"]["blame_commit"] is None
+    assert got["err_00000000a2"]["source_line"] == 3
+    assert got["err_00000000a3"]["blame_commit"] is None

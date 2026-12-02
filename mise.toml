@@ -1,0 +1,4 @@
+[tools]
+uv = "0.13.11"
+"github:relatedb/relate" = "1.5.0"
+duckdb = "2.0.0"

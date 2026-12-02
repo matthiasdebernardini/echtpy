@@ -1,0 +1,384 @@
+import subprocess
+from datetime import datetime
+
+import pytest
+
+from cc_records import (Transcript, bash_result, edit_result, read_result, text_block, thinking_block,
+                        tool_use_block, usage, write_result)
+from echtpy import ingest, project, store, transcripts
+
+ROOT = "/home/dev/app"  # where the invented transcripts say the repo was
+
+
+def git(repo, *args):
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "clone"
+    (root / "src").mkdir(parents=True)
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.invalid")
+    (root / "app.py").write_text("print('hi')\n")
+    (root / "src" / "total.py").write_text("TOTAL = 1\n")
+    git(root, "add", ".")
+    git(root, "commit", "-q", "-m", "first")
+    return root
+
+
+@pytest.fixture
+def cc(tmp_path):
+    d = tmp_path / "projects"
+    d.mkdir()
+    return d
+
+
+def sid(n: int) -> str:
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+def load(repo, cc, tmp_path, name="build"):
+    """Run the transcript loader and ingest's SQL step into a fresh staging database."""
+    proj = project.resolve(repo=repo, store=tmp_path / name, transcripts=cc, recorded_root=ROOT)
+    build = store.new_build(proj.store)
+    con = store.open_staging(build)
+    transcripts.load(con, proj)
+    con.execute(ingest.FINISH)
+    return con
+
+
+def rows(con, sql):
+    return con.execute(sql).fetchall()
+
+
+def head_sha(repo):
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+
+
+def test_prompt_rule_for_each_kind(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.mode()
+    t.attachment()
+    t.assistant([text_block("left over from before")])      # before any prompt: preamble
+    t.prompt("typed prompt")
+    t.prompt("queued prompt", source="queued")
+    t.prompt("accepted suggestion", source="suggestion_accepted")
+    t.prompt("from the sdk", source="sdk")
+    t.prompt("<task-notification>done</task-notification>", source="system")
+    t.prompt("<system-reminder>typed but tagged</system-reminder>")
+    t.prompt([{"type": "image", "source": {}}, text_block("with an image")])
+    t.meta("skill body")
+    t.compact_summary()
+    t.slash("review", "now")
+    t.prompt("an old prompt without the field", source=None)
+    t.prompt("<local-command-stdout>ok</local-command-stdout>", source=None)
+    tid = t.tool("Read", {"file_path": f"{ROOT}/app.py"}, "x", tool_use_result=read_result(f"{ROOT}/app.py"))
+    t.write(cc)
+    con = load(repo, cc, tmp_path)
+
+    kinds = rows(con, "SELECT prompt_kind, prompt FROM agent_runs ORDER BY started_at")
+    assert kinds == [
+        ("preamble", None), ("typed", "typed prompt"), ("queued", "queued prompt"),
+        ("suggestion_accepted", "accepted suggestion"), ("sdk", "from the sdk"),
+        ("system_tag", "<system-reminder>typed but tagged</system-reminder>"), ("typed", "with an image"),
+        ("slash", "<command-name>/review</command-name>\n<command-message>review</command-message>\n"
+                  "<command-args>now</command-args>"),
+        ("untagged", "an old prompt without the field"),
+    ]
+    assert rows(con, "SELECT n_runs, n_prompts FROM sessions") == [(9, 8)]
+    # The tool call after the machine-made record still belongs to the last human prompt.
+    assert rows(con, f"SELECT r.prompt_kind FROM tool_calls c JOIN agent_runs r USING (run_id) "
+                     f"WHERE c.id = '{tid}'") == [("untagged",)]
+
+
+def test_usage_takes_the_largest_value(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.prompt("go")
+    u = usage(input_tokens=100, output_tokens=40, cache_read=1000, cache_write_5m=200, cache_write_1h=300)
+    mid = t.assistant([thinking_block("hmm"), text_block("part one"), text_block("part two")], usage=u,
+                      model="claude-sonnet-5")
+    t.write(cc)
+    con = load(repo, cc, tmp_path)
+
+    (row,) = rows(con, "SELECT id, records, input_tokens, output_tokens, cache_read_input_tokens, "
+                       "cache_creation_input_tokens, cache_creation_1h_tokens, estimated_cost_usd FROM api_calls")
+    assert row[:7] == (mid, 3, 100, 40, 1000, 500, 300)
+    # claude-sonnet-5: $2 in, $2.50 5m write, $4 1h write, $0.20 cache read, $10 out per million.
+    assert row[7] == pytest.approx((100 * 2 + 200 * 2.5 + 300 * 4 + 1000 * 0.2 + 40 * 10) / 1e6)
+    (trace,) = rows(con, "SELECT claude_response, thinking, action FROM agent_traces")
+    assert trace == ("part one\npart two", "hmm", "respond")
+    assert rows(con, "SELECT output_tokens, api_calls, status FROM agent_runs") == [(40, 1, "completed")]
+
+
+def test_unknown_model_has_no_cost(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.prompt("go")
+    t.assistant([text_block("hi")], model="some-other-model")
+    t.assistant([text_block("written by Claude Code")], model="<synthetic>")
+    t.write(cc)
+    con = load(repo, cc, tmp_path)
+    assert rows(con, "SELECT model, estimated_cost_usd, price_source FROM api_calls") == [
+        ("some-other-model", None, None)]
+    assert rows(con, "SELECT count(*) FROM agent_traces") == [(2,)]
+
+
+def test_duplicate_uuid_is_kept_once(repo, cc, tmp_path):
+    first = Transcript(sid(1), ROOT)
+    first.prompt("start")
+    first.assistant([text_block("one")])
+    first.write(cc)
+    resumed = Transcript(sid(2), ROOT, start=datetime(2026, 12, 7, 9, 0, 0))
+    resumed.copy_from(first, 2)
+    resumed.prompt("carry on")
+    resumed.assistant([text_block("two")])
+    resumed.write(cc)
+    con = load(repo, cc, tmp_path)
+
+    assert rows(con, "SELECT session_id, prompt FROM agent_runs ORDER BY started_at") == [
+        (sid(1), "start"), (sid(2), "carry on")]
+    assert rows(con, "SELECT count(*) FROM agent_traces") == [(2,)]
+
+
+def test_subagent_and_workflow_agents_attach_to_their_run(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.prompt("first prompt")
+    sub = t.spawn_agent("a1111111111111111")
+    sub.assistant([text_block("sub working")])
+    sub.tool("Edit", {"file_path": f"{ROOT}/app.py", "old_string": "a", "new_string": "b"}, "ok",
+             tool_use_result=edit_result(f"{ROOT}/app.py"))
+    loose = t.spawn_agent("a2222222222222222", with_tool_use_id=False)
+    loose.assistant([text_block("attached by agentId")])
+    t.prompt("second prompt")
+    wf = t.run_workflow("wf_0123abcd-ef0", ["a3333333333333333", "a4444444444444444"])
+    for a in wf:
+        a.assistant([text_block("workflow step")])
+    t.write(cc)
+    con = load(repo, cc, tmp_path)
+
+    runs = dict(rows(con, "SELECT prompt, run_id FROM agent_runs"))
+    assert rows(con, "SELECT agent_id, run_id, attach_method, workflow_dir FROM agents ORDER BY agent_id") == [
+        ("a1111111111111111", runs["first prompt"], "meta.toolUseId", None),
+        ("a2222222222222222", runs["first prompt"], "toolUseResult.agentId", None),
+        ("a3333333333333333", runs["second prompt"], "toolUseResult.transcriptDir", "wf_0123abcd-ef0"),
+        ("a4444444444444444", runs["second prompt"], "toolUseResult.transcriptDir", "wf_0123abcd-ef0"),
+    ]
+    assert rows(con, "SELECT prompt, subagent_count FROM agent_runs ORDER BY started_at") == [
+        ("first prompt", 2), ("second prompt", 2)]
+    # Subagent rows keep their agent_id, and their file as the source.
+    assert rows(con, "SELECT f.agent_id, f.rel_path, f.run_id, c.source_file "
+                     "FROM file_touches f JOIN tool_calls c ON c.id = f.tool_call_id") == [
+        ("a1111111111111111", "app.py", runs["first prompt"],
+         f"-home-dev-app/{sid(1)}/subagents/agent-a1111111111111111.jsonl")]
+    assert rows(con, "SELECT count(*) FROM agent_traces WHERE agent_id IS NOT NULL") == [(5,)]
+    # The final response of a run comes from the main thread, not a subagent.
+    assert rows(con, "SELECT final_response FROM agent_runs WHERE prompt = 'second prompt'") == [(None,)]
+
+
+def test_sessions_in_two_folders_are_matched_by_cwd(repo, cc, tmp_path):
+    a = Transcript(sid(1), ROOT)
+    a.prompt("at the root")
+    a.write(cc)
+    b = Transcript(sid(2), f"{ROOT}/src")
+    b.prompt("in a subdirectory")
+    b.tool("Edit", {"file_path": "total.py", "old_string": "1", "new_string": "2"}, "ok")
+    b.write(cc)
+    # A folder named after the repo whose session ran elsewhere is not the repo's.
+    c = Transcript(sid(3), "/home/dev/elsewhere")
+    c.prompt("not this repo")
+    c.write(cc, folder="-home-dev-app")
+    con = load(repo, cc, tmp_path)
+
+    assert rows(con, "SELECT session_id, cwd, source_file FROM sessions ORDER BY session_id") == [
+        (sid(1), ROOT, f"-home-dev-app/{sid(1)}.jsonl"),
+        (sid(2), f"{ROOT}/src", f"-home-dev-app-src/{sid(2)}.jsonl"),
+    ]
+    assert rows(con, "SELECT file_path, rel_path FROM file_touches") == [("total.py", "src/total.py")]
+
+
+def test_session_that_moves_into_the_repo_is_matched(repo, cc, tmp_path):
+    # Started in the home directory, then worked and committed inside the repo.
+    m = Transcript(sid(1), "/home/dev")
+    m.prompt("look around first")
+    m.cwd = ROOT
+    m.bash_commit("git commit -m 'first'", head_sha(repo)[:7], "first")
+    m.write(cc, folder="-home-dev")
+    # Only names the repo in its text; its working directory never enters it.
+    o = Transcript(sid(2), "/home/dev")
+    o.prompt(f"what is in {ROOT}/app.py?")
+    o.write(cc, folder="-home-dev")
+    con = load(repo, cc, tmp_path)
+
+    assert rows(con, "SELECT session_id, cwd FROM sessions") == [(sid(1), "/home/dev")]
+    assert rows(con, "SELECT session_id, cwd, in_repo, commit_hashes FROM tool_calls WHERE is_git_commit") == [
+        (sid(1), ROOT, True, [head_sha(repo)[:7]])]
+
+
+def test_session_that_only_passes_through_the_repo_is_ignored(repo, cc, tmp_path):
+    # Started in the home directory, stepped into the repo, then did other work: no repo
+    # file touched and no repo commit, so it is not this repo's session.
+    p = Transcript(sid(1), "/home/dev")
+    p.prompt("tidy my notes")
+    p.cwd = ROOT
+    p.tool("Bash", {"command": "ls"}, "app.py\nsrc", tool_use_result=bash_result("app.py\nsrc"))
+    p.cwd = "/home/dev"
+    p.tool("Edit", {"file_path": "/home/dev/notes.md", "old_string": "a", "new_string": "b"}, "ok")
+    p.write(cc, folder="-home-dev")
+    # Started in the repo and later left it: still the repo's, whole.
+    r = Transcript(sid(2), ROOT)
+    r.prompt("start here")
+    r.cwd = "/home/dev"
+    r.tool("Bash", {"command": "ls"}, "x", tool_use_result=bash_result("x"))
+    r.write(cc)
+    con = load(repo, cc, tmp_path)
+
+    assert rows(con, "SELECT session_id FROM sessions") == [(sid(2),)]
+    # Its one call ran after it left, which the commit rule must be able to tell.
+    assert rows(con, "SELECT session_id, in_repo FROM tool_calls") == [(sid(2), False)]
+
+
+def test_neighbour_with_longer_name_is_ignored(repo, cc, tmp_path):
+    n = Transcript(sid(1), "/home/dev/app-tools")
+    n.prompt("work on the neighbour")
+    n.tool("Edit", {"file_path": "/home/dev/app-tools/lib.py", "old_string": "a", "new_string": "b"}, "ok")
+    n.bash_commit("git commit -am 'tools'", "abcdef1")
+    n.write(cc)
+    con = load(repo, cc, tmp_path)
+    assert rows(con, "SELECT count(*) FROM sessions") == [(0,)]
+    assert rows(con, "SELECT count(*) FROM tool_calls") == [(0,)]
+
+
+def test_deleted_sibling_worktree_is_mapped(repo, cc, tmp_path):
+    w = Transcript(sid(1), "/home/dev/app-fix-totals")
+    w.prompt("fix totals in a worktree")
+    w.tool("Edit", {"file_path": "/home/dev/app-fix-totals/src/total.py", "old_string": "1", "new_string": "2"},
+           "ok", tool_use_result=edit_result("/home/dev/app-fix-totals/src/total.py"))
+    w.tool("Write", {"file_path": "/home/dev/app-fix-totals/brand_new.py", "content": "x"}, "ok",
+           tool_use_result=write_result("/home/dev/app-fix-totals/brand_new.py"))
+    w.write(cc)
+    # A sibling session that only proves itself through a commit hash of this repo.
+    c = Transcript(sid(2), "/home/dev/app-wt2")
+    c.prompt("commit from another worktree")
+    c.bash_commit("git commit -m 'first'", head_sha(repo)[:7], "first")
+    c.write(cc)
+    con = load(repo, cc, tmp_path)
+
+    assert rows(con, "SELECT session_id FROM sessions ORDER BY 1") == [(sid(1),), (sid(2),)]
+    assert rows(con, "SELECT rel_path, kind, write_type FROM file_touches ORDER BY started_at") == [
+        ("src/total.py", "edit", None), (None, "write", "create")]
+
+
+def test_rel_path_mapping(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.prompt("touch files")
+    paths = [f"{ROOT}/.claude/worktrees/quick-fix/app.py",   # in-repo worktree: same repo file
+             f"{ROOT}/src/../app.py",                        # normalised
+             "/etc/hosts",                                    # outside the repo
+             "/home/dev/other/app.py",                        # another project
+             "src/total.py"]                                  # relative to the record's cwd
+    for p in paths:
+        t.tool("Read", {"file_path": p}, "x", tool_use_result=read_result(p))
+    t.write(cc)
+    con = load(repo, cc, tmp_path)
+    assert rows(con, "SELECT file_path, rel_path FROM file_touches ORDER BY started_at") == [
+        (paths[0], "app.py"), (paths[1], "app.py"), (paths[2], None), (paths[3], None),
+        (paths[4], "src/total.py")]
+
+
+def test_git_commit_calls_and_hashes(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.prompt("commit it")
+    first = t.bash_commit("git add . && git commit -m 'start'", "1a2b3c4", "start", root_commit=True)
+    second = t.bash_commit("git commit -m 'next'", "5d6e7f8", "next", branch="feature/x")
+    plain = t.tool("Bash", {"command": "git log --oneline"}, "[main 1a2b3c4] start",
+                   tool_use_result=bash_result("[main 1a2b3c4] start"))
+    # The hash only in stdout, the result text replaced by a note.
+    only_stdout = t.tool("Bash", {"command": "git commit -m 'quiet'"}, "Output saved.",
+                         tool_use_result=bash_result("[main 9a8b7c6d] quiet\n"))
+    failed = t.tool("Bash", {"command": "git commit -m 'nothing'"}, "nothing to commit", is_error=True,
+                    tool_use_result=bash_result("nothing to commit"))
+    t.write(cc)
+    con = load(repo, cc, tmp_path)
+
+    got = {r[0]: r[1:] for r in rows(con, "SELECT id, is_git_commit, commit_hashes, success, error_type "
+                                          "FROM tool_calls")}
+    assert got == {first: (True, ["1a2b3c4"], True, None), second: (True, ["5d6e7f8"], True, None),
+                   plain: (False, None, True, None), only_stdout: (True, ["9a8b7c6d"], True, None),
+                   failed: (True, [], False, "tool_error")}
+    (row,) = rows(con, f"SELECT cwd, ended_at - started_at, duration_ms, result_chars, has_result "
+                       f"FROM tool_calls WHERE id = '{first}'")
+    assert row[0] == ROOT and row[2] == 1000 and row[4] is True
+
+
+def test_prompt_index_and_parent_run(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.assistant([text_block("resumed")])
+    p1 = t.prompt("one")
+    t.prompt("<task-notification>x</task-notification>", source="system")
+    p2 = t.prompt("two")
+    p3 = t.slash("clear")
+    t.bridge("bridge_abc")
+    t.bridge("bridge_abc")
+    t.write(cc)
+    con = load(repo, cc, tmp_path)
+
+    pre = f"{sid(1)}:preamble"
+    assert rows(con, "SELECT run_id, prompt_index, parent_run_id, source, source_line FROM agent_runs "
+                     "ORDER BY started_at") == [
+        (pre, None, None, "claude_code", 1), (p1, 1, pre, "claude_code", 2), (p2, 2, p1, "claude_code", 4),
+        (p3, 3, p2, "claude_code", 5)]
+    assert rows(con, "SELECT session_id, bridge_id FROM session_bridges") == [(sid(1), "bridge_abc")]
+    (s,) = rows(con, "SELECT started_at, ended_at, git_branch, cc_version, entrypoint FROM sessions")
+    assert s == (datetime(2026, 12, 6, 14, 0, 1), datetime(2026, 12, 6, 14, 0, 5), "main", "2.1.40", "cli")
+
+
+def test_source_line_points_at_the_record(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.mode()
+    t.prompt("go")
+    tid = t.next_id("toolu_")
+    mid = t.assistant([text_block("first"), tool_use_block(tid, "Read", {"file_path": f"{ROOT}/app.py"})])
+    path = t.write(cc)
+    con = load(repo, cc, tmp_path)
+    lines = path.read_text().splitlines()
+    (src, line) = rows(con, f"SELECT source_file, source_line FROM agent_traces WHERE id = '{mid}'")[0]
+    assert (src, line) == (f"-home-dev-app/{sid(1)}.jsonl", 3) and mid in lines[line - 1]
+    (line,) = rows(con, f"SELECT source_line FROM tool_calls WHERE id = '{tid}'")[0]
+    assert tid in lines[line - 1]
+
+
+def test_loading_twice_gives_identical_rows(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.prompt("go")
+    sub = t.spawn_agent("a5555555555555555")
+    sub.tool("Read", {"file_path": f"{ROOT}/app.py"}, "x", tool_use_result=read_result(f"{ROOT}/app.py"))
+    t.bash_commit("git commit -m x", "1234567")
+    t.write(cc)
+    w = Transcript(sid(2), "/home/dev/app-wt")
+    w.prompt("in a worktree")
+    w.tool("Edit", {"file_path": "/home/dev/app-wt/app.py", "old_string": "a", "new_string": "b"}, "ok")
+    w.write(cc)
+    first = load(repo, cc, tmp_path, "one")
+    second = load(repo, cc, tmp_path, "two")
+    for table in ["sessions", "session_bridges", "agent_runs", "agents", "agent_traces", "api_calls",
+                  "tool_calls", "file_touches"]:
+        a = rows(first, f"SELECT * FROM {table} ORDER BY ALL")
+        assert a == rows(second, f"SELECT * FROM {table} ORDER BY ALL")
+        if table not in ("session_bridges",):
+            assert a, table
+    # Loading into the same database again replaces rows rather than adding them.
+    before = {t: rows(first, f"SELECT count(*) FROM {t}") for t in ("agent_runs", "tool_calls", "api_calls")}
+    proj = project.resolve(repo=repo, store=tmp_path / "one", transcripts=cc, recorded_root=ROOT)
+    transcripts.load(first, proj)
+    assert before == {t: rows(first, f"SELECT count(*) FROM {t}") for t in before}
+
+
+def test_contains_finds_a_needle_across_chunks(tmp_path):
+    needle = b"/home/dev/app"
+    for at in (0, (1 << 20) - 5, (1 << 20) - len(needle), 1 << 20, 3 << 20):
+        f = tmp_path / f"{at}.jsonl"
+        f.write_bytes(b"x" * at + needle + b"y" * 10)
+        assert transcripts._contains(f, needle)
+    f.write_bytes(b"x" * (2 << 20))
+    assert not transcripts._contains(f, needle)
