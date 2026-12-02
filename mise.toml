@@ -1,4 +1,10 @@
 [tools]
 uv = "0.13.11"
-"github:relatedb/relate" = "1.5.0"
 duckdb = "2.0.0"
+
+# The Relate command line. It must be the same version as relate-db in pyproject.toml.
+# The pattern names the command line binary: left to itself, mise picks the C library
+# archive from the same release on Linux.
+[tools."github:relatedb/relate"]
+version = "1.5.0"
+asset_pattern = 'relate-{{ os(macos="darwin") }}-{{ arch(x64="amd64") }}'

@@ -1,0 +1,631 @@
+"""echtpy why: from a line, a commit or a phrase back to the commit, the session and its prompts.
+
+No model: git blame and queries only. An engine supplies the facts about one commit or
+one prompt (cypher_* over the links file, sql_* over the tables alone); blame, the text
+search, the exact edit, the answer's shape and its rendering are shared, so both engines
+give the same answer.
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+import duckdb
+import relate
+
+from echtpy import schema, store
+from echtpy.project import Project
+
+UNCOMMITTED = "0" * 40
+MIN_MATCH = 4    # non-space characters a line needs before matching it against edits means anything
+MAX_EDITS = 5
+MAX_FILES = 5
+MAX_HITS = 5
+MAX_COMMITS = 5  # commits shown under a prompt hit
+SHOWN = 100      # characters of a prompt shown on one line
+
+# One commit, the session that made it, that session's human prompts up to the commit,
+# the sessions it continues, the files the commit changed, and the session's edits to $path.
+# With no MADE relationship s is null and every subquery on s is empty.
+COMMIT_FACTS = """\
+MATCH (c:Commit {hash: $hash})
+OPTIONAL MATCH (s:Session)-[m:MADE]->(c)
+RETURN c.hash AS hash, c.short AS short, c.ms AS ms, c.subject AS subject,
+  s.id AS session, s.date AS date, s.prompts AS prompts,
+  m.rule AS rule, m.run_id AS run_id, m.tool_call_id AS tool_call_id,
+  COLLECT { MATCH (c)-[:CHANGED]->(f:File) RETURN f.path ORDER BY f.path } AS changed,
+  COLLECT { MATCH (s)-[:HAS_RUN]->(r:Run) WHERE r.index IS NOT NULL AND r.ms <= c.ms
+            RETURN r {.id, .index, .ms} ORDER BY r.index } AS runs,
+  COLLECT { MATCH (s)-[k:CONTINUES]->(e:Session) RETURN {id: e.id, via: k.via} ORDER BY e.id } AS continues,
+  COLLECT { MATCH (s)-[:HAS_RUN]->(r:Run)-[e:EDITED]->(:File {path: $path})
+            RETURN {run_id: r.id, index: r.index, n: e.n, first_ms: e.first_ms, last_ms: e.last_ms,
+                    tool_calls: e.tool_calls} ORDER BY e.first_ms, r.id } AS edited"""
+
+# The runs that edited a file, newest first: the answer for a line not committed yet.
+FILE_EDITS = """\
+MATCH (s:Session)-[:HAS_RUN]->(r:Run)-[e:EDITED]->(:File {path: $path})
+RETURN s.id AS session, r.id AS run_id, r.index AS index, e.n AS n,
+  e.first_ms AS first_ms, e.last_ms AS last_ms, e.tool_calls AS tool_calls
+ORDER BY e.last_ms DESC, r.id LIMIT $max_rows"""
+
+# A prompt's session, and the commits that session made from the prompt's start on.
+RUN_FACTS = """\
+MATCH (s:Session)-[:HAS_RUN]->(r:Run {id: $run})
+RETURN s.id AS session, s.date AS date, s.prompts AS prompts, r.index AS index, r.ms AS ms,
+  COLLECT { MATCH (s)-[:MADE]->(c:Commit) WHERE c.ms >= r.ms
+            RETURN c {.hash, .short, .ms, .subject} ORDER BY c.ms, c.hash LIMIT $max_rows } AS commits"""
+
+# The SQL engine reads what the links file was built from (links.STEPS), so every join
+# below mirrors a node MATCH there: a row whose node is missing has no relationship either.
+
+# Every run's edits to $path, as EDITED holds them.
+EDITS_SQL = """\
+SELECT r.session_id, f.run_id, r.prompt_index AS "index", count(*) AS n,
+    epoch_ms(min(f.started_at)) AS first_ms, epoch_ms(max(f.started_at)) AS last_ms,
+    list(f.tool_call_id ORDER BY f.started_at, f.tool_call_id) AS tool_calls
+  FROM file_touches f
+  JOIN agent_runs r ON r.run_id = f.run_id
+  JOIN sessions s ON s.session_id = r.session_id
+  WHERE f.rel_path = $path AND f.kind IN ('edit', 'write')
+  GROUP BY r.session_id, f.run_id, r.prompt_index"""
+
+COMMIT_FACTS_SQL = f"""\
+SELECT c.hash, c.short, epoch_ms(c.committed_at) AS ms, c.subject,
+  s.session_id AS session, strftime(s.started_at, '%Y-%m-%d') AS date, s.n_prompts AS prompts,
+  m.rule, m.run_id, m.tool_call_id,
+  coalesce((SELECT list(f.file ORDER BY f.file) FROM commit_files f WHERE f.hash = c.hash), []) AS changed,
+  coalesce((SELECT list({{'id': r.run_id, 'index': r.prompt_index, 'ms': epoch_ms(r.started_at)}}
+                        ORDER BY r.prompt_index)
+            FROM agent_runs r
+            WHERE r.session_id = s.session_id AND r.prompt_index IS NOT NULL
+              AND epoch_ms(r.started_at) <= epoch_ms(c.committed_at)), []) AS runs,
+  coalesce((SELECT list({{'id': k.earlier_session_id, 'via': k.via_commit}} ORDER BY k.earlier_session_id)
+            FROM session_continues k JOIN sessions e ON e.session_id = k.earlier_session_id
+            WHERE k.session_id = s.session_id), []) AS continues,
+  coalesce((SELECT list({{'run_id': e.run_id, 'index': e.index, 'n': e.n, 'first_ms': e.first_ms,
+                          'last_ms': e.last_ms, 'tool_calls': e.tool_calls}} ORDER BY e.first_ms, e.run_id)
+            FROM ({EDITS_SQL}) e WHERE e.session_id = s.session_id), []) AS edited
+FROM commits c
+LEFT JOIN commit_sessions m ON m.hash = c.hash
+LEFT JOIN sessions s ON s.session_id = m.session_id
+WHERE c.hash = $hash"""
+
+FILE_EDITS_SQL = f"""\
+SELECT session_id AS session, run_id, "index", n, first_ms, last_ms, tool_calls
+FROM ({EDITS_SQL})
+ORDER BY last_ms DESC, run_id LIMIT $max_rows"""
+
+RUN_FACTS_SQL = """\
+SELECT s.session_id AS session, strftime(s.started_at, '%Y-%m-%d') AS date, s.n_prompts AS prompts,
+  r.prompt_index AS "index", epoch_ms(r.started_at) AS ms,
+  coalesce((SELECT list_slice(list({'hash': c.hash, 'short': c.short, 'ms': epoch_ms(c.committed_at),
+                                    'subject': c.subject} ORDER BY epoch_ms(c.committed_at), c.hash), 1, $max_rows)
+            FROM commit_sessions m JOIN commits c ON c.hash = m.hash
+            WHERE m.session_id = s.session_id AND epoch_ms(c.committed_at) >= epoch_ms(r.started_at)), []) AS commits
+FROM agent_runs r JOIN sessions s ON s.session_id = r.session_id
+WHERE r.run_id = $run"""
+
+# The text search, the same for both engines: it is a question about the tables. Each word
+# is a parameter and is matched with contains(), so quotes, % and _ in the target are plain text.
+TEXT_HITS = """\
+WITH hay AS (
+  SELECT 'prompt' AS kind, run_id AS id, epoch_ms(started_at) AS ms, prompt AS text,
+         NULL::VARCHAR AS type, NULL::VARCHAR AS file, NULL::INTEGER AS line
+    FROM agent_runs WHERE prompt_index IS NOT NULL
+  UNION ALL
+  SELECT 'commit', hash, epoch_ms(committed_at), concat_ws(chr(10), subject, body), NULL, NULL, NULL
+    FROM commits
+  UNION ALL
+  SELECT 'error', error_id, epoch_ms(occurred_at), message, exc_type, file, line
+    FROM errors)
+SELECT kind, id, ms, text, type, file, line FROM hay
+WHERE list_bool_and(list_transform($words, lambda w: contains(lower(text), lower(w))))
+ORDER BY ms DESC NULLS LAST, kind, id
+LIMIT $max_rows"""
+
+
+class UserError(Exception):
+    """A mistake the user can fix; the command line prints it as one line and exits 2."""
+
+
+@dataclass
+class Sources:
+    """What one answer reads: the tables always, the links file for the Cypher engine."""
+    project: Project
+    engine: str
+    con: duckdb.DuckDBPyConnection
+    g: relate.Connection | None
+    queries: list[dict] = field(default_factory=list)
+    query_ms: float = 0.0
+
+    def cypher(self, query: str, params: dict) -> list[dict]:
+        t = time.perf_counter()
+        rows = [dict(r) for r in self.g.execute(query, params)]
+        self.query_ms += (time.perf_counter() - t) * 1000
+        self.queries.append({"engine": "cypher", "query": query, "params": params})
+        return rows
+
+    def sql(self, query: str, params: dict) -> list[dict]:
+        t = time.perf_counter()
+        cur = self.con.execute(query, params)
+        cols = [d[0] for d in cur.description]
+        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        self.query_ms += (time.perf_counter() - t) * 1000
+        self.queries.append({"engine": "sql", "query": query, "params": params})
+        return rows
+
+
+# ---- the engines ------------------------------------------------------------------
+#
+# facts(src, commit_hash, path) returns, for a commit (commit_hash given):
+#   {"commit": {"hash", "short", "ms", "subject"} or None when the commit is not in the store,
+#    "made": {"session": {"id", "date", "prompts"}, "rule", "run_id", "tool_call_id"} or None,
+#    "runs": [{"id", "index", "ms"}]   the session's human prompts (index not null) with ms <= the
+#                                      commit's ms, by index; [] without a session,
+#    "continues": [{"id", "via"}]      sessions the session CONTINUES, by id,
+#    "changed": [path]                 files the commit CHANGED, sorted,
+#    "edited": [{"run_id", "index", "n", "first_ms", "last_ms", "tool_calls": [id]}]
+#                                      the session's EDITED relationships to path, by first_ms then
+#                                      run id; [] when path is None or there is no session}
+# and for a line not committed yet (commit_hash None):
+#   {"file_edits": [{"session", "run_id", "index", "n", "first_ms", "last_ms", "tool_calls": [id]}]}
+#                                      every run's EDITED relationship to path, newest last_ms
+#                                      first, then run id; at most MAX_EDITS.
+# run_facts(src, run_id) returns, for one run:
+#   {"session": {"id", "date", "prompts"} or None when the run has no session,
+#    "index", "ms",
+#    "commits": [{"hash", "short", "ms", "subject"}]   commits the session MADE at or after
+#                                                      the run's start, oldest first; at most MAX_COMMITS}
+# Times are epoch milliseconds, UTC. Engines record their queries through src.cypher or src.sql.
+
+def _commit_facts(rows: list[dict]) -> dict:
+    """The facts for a commit from the one row either engine's query returns."""
+    if not rows:
+        return {"commit": None, "made": None, "runs": [], "continues": [], "changed": [], "edited": []}
+    r = rows[0]
+    made = None
+    if r["session"] is not None:
+        made = {"session": {"id": r["session"], "date": r["date"], "prompts": r["prompts"]},
+                "rule": r["rule"], "run_id": r["run_id"], "tool_call_id": r["tool_call_id"]}
+    return {
+        "commit": {"hash": r["hash"], "short": r["short"], "ms": r["ms"], "subject": r["subject"]},
+        "made": made,
+        "runs": [{"id": x["id"], "index": x["index"], "ms": x["ms"]} for x in r["runs"]],
+        "continues": [{"id": x["id"], "via": x["via"]} for x in r["continues"]],
+        "changed": list(r["changed"]),
+        "edited": [{k: x[k] for k in ("run_id", "index", "n", "first_ms", "last_ms")}
+                   | {"tool_calls": list(x["tool_calls"])} for x in r["edited"]],
+    }
+
+
+def _file_edits(rows: list[dict]) -> dict:
+    return {"file_edits": [{k: x[k] for k in ("session", "run_id", "index", "n", "first_ms", "last_ms")}
+                           | {"tool_calls": list(x["tool_calls"])} for x in rows]}
+
+
+def _run_facts(rows: list[dict]) -> dict:
+    if not rows:
+        return {"session": None, "index": None, "ms": None, "commits": []}
+    r = rows[0]
+    return {"session": {"id": r["session"], "date": r["date"], "prompts": r["prompts"]},
+            "index": r["index"], "ms": r["ms"],
+            "commits": [{k: c[k] for k in ("hash", "short", "ms", "subject")} for c in r["commits"]]}
+
+
+def cypher_facts(src: Sources, commit_hash: str | None, path: str | None) -> dict:
+    if commit_hash is None:
+        return _file_edits(src.cypher(FILE_EDITS, {"path": path, "max_rows": MAX_EDITS}))
+    return _commit_facts(src.cypher(COMMIT_FACTS, {"hash": commit_hash, "path": path}))
+
+
+def sql_facts(src: Sources, commit_hash: str | None, path: str | None) -> dict:
+    """The same facts as cypher_facts, from the Parquet views in src.con alone."""
+    if commit_hash is None:
+        return _file_edits(src.sql(FILE_EDITS_SQL, {"path": path, "max_rows": MAX_EDITS}))
+    return _commit_facts(src.sql(COMMIT_FACTS_SQL, {"hash": commit_hash, "path": path}))
+
+
+def cypher_run_facts(src: Sources, run_id: str) -> dict:
+    return _run_facts(src.cypher(RUN_FACTS, {"run": run_id, "max_rows": MAX_COMMITS}))
+
+
+def sql_run_facts(src: Sources, run_id: str) -> dict:
+    return _run_facts(src.sql(RUN_FACTS_SQL, {"run": run_id, "max_rows": MAX_COMMITS}))
+
+
+FACTS = {"cypher": cypher_facts, "sql": sql_facts}
+RUN_FACTS_BY_ENGINE = {"cypher": cypher_run_facts, "sql": sql_run_facts}
+
+
+# ---- deciding what the target is ------------------------------------------------------
+
+def _git(project: Project, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(project.repo), *args], capture_output=True,
+                          text=True, errors="replace")
+
+
+def _tracked(project: Project, raw: str) -> tuple[str | None, str | None]:
+    """raw as a path relative to the repo root, and what it is there.
+
+    ("rel", "tracked") for a file git tracks; (None, "untracked") for a file that exists but git
+    does not track; ("rel", "gone") for a path in the repo's history that is not in the working
+    tree; (None, None) when raw names nothing, so the target is text.
+    """
+    repo = os.path.realpath(project.repo)
+    found = None
+    gone = None
+    # The current directory first: a path copied from an editor or a shell in a subdirectory.
+    for base in (os.getcwd(), repo):
+        full = os.path.normpath(os.path.join(base, raw))
+        rel = os.path.relpath(os.path.realpath(os.path.dirname(full)), repo)
+        if rel == ".." or rel.startswith(".." + os.sep):
+            if os.path.isfile(full):
+                found = "untracked"
+            continue
+        rel = os.path.normpath(Path(rel, os.path.basename(full))).replace(os.sep, "/")
+        if os.path.isfile(full):
+            out = _git(project, "-c", "core.quotePath=false", "ls-files", "-z", "--", f":(literal){rel}")
+            if rel in out.stdout.split("\0"):
+                return rel, "tracked"
+            found = "untracked"
+        elif gone is None and not os.path.isdir(full):
+            out = _git(project, "log", "-1", "--format=%H", "--", f":(literal){rel}")
+            if out.returncode == 0 and out.stdout.strip():
+                gone = rel
+    if found:
+        return None, found
+    return (gone, "gone") if gone else (None, None)
+
+
+def _commit_matches(project: Project, prefix: str) -> list[str]:
+    parquet = store.literal(str(project.tables / "commits.parquet"))
+    rows = duckdb.execute(f"SELECT hash FROM read_parquet({parquet}) WHERE starts_with(hash, ?) ORDER BY hash",
+                          [prefix.lower()]).fetchall()
+    return [r[0] for r in rows]
+
+
+def resolve(project: Project, target: str) -> dict:
+    """What the target names: {"kind": "error" | "line" | "commit" | "text", ...}.
+
+    A line carries "path" (relative to the repo root) and "line"; a commit carries "hash".
+    """
+    if target.startswith("err_") or target == "error":
+        return {"kind": "error", "target": target}
+    # A signed number, so "app.py:-1" is a line out of range and not a phrase to search for.
+    m = re.fullmatch(r"(.*\S):([-+]?\d+)", target)
+    if m:
+        path, state = _tracked(project, m.group(1))
+        if state == "tracked":
+            return {"kind": "line", "target": target, "path": path, "line": int(m.group(2))}
+        if state == "untracked":
+            raise UserError(f"{m.group(1)} is not a file tracked by git")
+        if state == "gone":
+            raise UserError(f"{path} is in the git history but not in the working tree")
+    if re.fullmatch(r"[0-9a-fA-F]{4,40}", target):
+        hashes = _commit_matches(project, target)
+        if len(hashes) == 1:
+            return {"kind": "commit", "target": target, "hash": hashes[0]}
+        if len(hashes) > 1:
+            raise UserError(f"commit prefix {target} is ambiguous: it matches {len(hashes)} commits")
+    return {"kind": "text", "target": target}
+
+
+# ---- the shared steps --------------------------------------------------------------------
+
+def blame(project: Project, path: str, line: int) -> dict:
+    """The commit that wrote the line in the working tree (None if not committed) and its text."""
+    lines = (project.repo / path).read_bytes().decode(errors="replace").splitlines()
+    if not 1 <= line <= len(lines):
+        raise UserError(f"{path} has {len(lines)} lines; line {line} is out of range")
+    out = _git(project, "blame", "--porcelain", "-L", f"{line},{line}", "--", path)
+    if out.returncode != 0:
+        raise UserError(f"git blame failed on {path}:{line}: {out.stderr.strip()}")
+    head, *rest = out.stdout.splitlines()
+    text = next(x[1:] for x in rest if x.startswith("\t"))
+    h = head.split()[0]
+    return {"hash": None if h == UNCOMMITTED else h, "text": text}
+
+
+def _utc(ms: int) -> datetime:
+    return datetime.fromtimestamp(ms / 1000, UTC)
+
+
+def _iso(ms: int | None) -> str | None:
+    return None if ms is None else _utc(ms).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _prompt_texts(src: Sources, run_ids: list[str]) -> dict[str, str]:
+    # The links file keeps only the first 200 characters of a prompt; the table has it whole.
+    if not run_ids:
+        return {}
+    rows = src.sql("SELECT run_id, prompt FROM agent_runs WHERE list_contains($ids, run_id)", {"ids": run_ids})
+    return {r["run_id"]: r["prompt"] for r in rows}
+
+
+def _written(tool_input: str | None) -> list[str]:
+    """Every text a file tool's input writes."""
+    try:
+        args = json.loads(tool_input or "")
+    except ValueError:
+        return []
+    if not isinstance(args, dict):
+        return []
+    out = [args.get(k) for k in ("new_string", "content", "new_source")]
+    out += [e.get("new_string") for e in args.get("edits") or [] if isinstance(e, dict)]
+    return [s for s in out if isinstance(s, str)]
+
+
+def exact_edit(src: Sources, text: str, edited: list[dict], commit_ms: int) -> dict:
+    """The latest edit-tool call of the session that wrote the line's text, or why there is none."""
+    none = {"found": False, "reason": None, "run_id": None, "index": None, "tool": None, "tool_call_id": None}
+    needle = text.strip()
+    if len("".join(needle.split())) < MIN_MATCH:
+        return none | {"reason": f"the line is too short to match: fewer than {MIN_MATCH} non-space characters"}
+    before = [e for e in edited if e["first_ms"] <= commit_ms]
+    if not before:
+        return none | {"reason": "the session made no edit-tool change to this file; "
+                                 "a shell command may have written it"}
+    run_of = {t: e for e in before for t in e["tool_calls"]}
+    # A run that started editing before the commit can edit on after it; those calls did not
+    # write the committed line.
+    rows = src.sql("""SELECT id, tool_name, tool_input FROM tool_calls
+                      WHERE list_contains($ids, id) AND epoch_ms(started_at) <= $ms
+                      ORDER BY started_at DESC, id DESC""", {"ids": list(run_of), "ms": commit_ms})
+    for r in rows:
+        if any(needle in s for s in _written(r["tool_input"])):
+            e = run_of[r["id"]]
+            return {"found": True, "reason": None, "run_id": e["run_id"], "index": e["index"],
+                    "tool": r["tool_name"], "tool_call_id": r["id"]}
+    n = len(run_of)
+    return none | {"reason": f"the session edited the file {n} time{'' if n == 1 else 's'} "
+                             "but none wrote this text"}
+
+
+def _commit_part(src: Sources, facts: dict) -> dict:
+    """The answer's fields for a commit, from the engine's facts."""
+    c, made = facts["commit"], facts["made"]
+    texts = _prompt_texts(src, [r["id"] for r in facts["runs"]])
+    by = None
+    if made:
+        ids = [r["id"] for r in facts["runs"]]
+        # The run named by MADE, if it is a human prompt; else the last prompt before the commit.
+        by = made["run_id"] if made["run_id"] in ids else (ids[-1] if ids else None)
+    prompts = [{"run_id": r["id"], "index": r["index"], "time": _iso(r["ms"]), "text": texts.get(r["id"]),
+                "made_commit": r["id"] == by} for r in facts["runs"]]
+    made_by = next(({"run_id": p["run_id"], "index": p["index"]} for p in prompts if p["made_commit"]), None)
+    return {
+        "commit": {"hash": c["hash"], "short": c["short"], "time": _iso(c["ms"]), "subject": c["subject"]},
+        "session": made and made["session"],
+        "made": made and {"rule": made["rule"], "run_id": made["run_id"], "tool_call_id": made["tool_call_id"]},
+        "prompts": prompts,
+        "made_by": made_by,
+        "continues": [{"session": x["id"], "via": x["via"]} for x in facts["continues"]],
+        "changed": {"count": len(facts["changed"]), "files": facts["changed"]},
+    }
+
+
+def _empty(target: dict, engine: str) -> dict:
+    return {"target": target["target"], "kind": target["kind"], "engine": engine, "line": None,
+            "commit": None, "session": None, "made": None, "prompts": [], "made_by": None,
+            "continues": [], "changed": None, "exact_edit": None, "edits": None, "hits": None}
+
+
+def _prompt_hit(src: Sources, hit: dict) -> dict:
+    facts = RUN_FACTS_BY_ENGINE[src.engine](src, hit["id"])
+    return {"run_id": hit["id"], "index": facts["index"], "text": hit["text"], "session": facts["session"],
+            "commits": [{"hash": c["hash"], "short": c["short"], "time": _iso(c["ms"]), "subject": c["subject"]}
+                        for c in facts["commits"]]}
+
+
+def text_answer(src: Sources, target: str) -> dict:
+    """The answer for a text target: hits over human prompts, commit messages and errors.
+
+    Every word of the target must appear, in any case. At most MAX_HITS, newest first.
+    """
+    out = _empty({"kind": "text", "target": target}, src.engine)
+    rows = src.sql(TEXT_HITS, {"words": target.split(), "max_rows": MAX_HITS})
+    hits = []
+    for h in rows:
+        hit = {"kind": h["kind"], "id": h["id"], "time": _iso(h["ms"])}
+        if h["kind"] == "prompt":
+            hit |= _prompt_hit(src, h)
+        elif h["kind"] == "commit":
+            hit |= _commit_part(src, FACTS[src.engine](src, h["id"], None))
+        else:
+            hit |= {"type": h["type"], "message": h["text"], "file": h["file"], "line": h["line"]}
+        hits.append(hit)
+    out["hits"] = hits
+    return out
+
+
+def _open(project: Project, engine: str) -> Sources:
+    con = duckdb.connect()
+    for t in schema.TABLE_NAMES:
+        con.execute(f"CREATE VIEW {t} AS SELECT * FROM read_parquet("
+                    f"{store.literal(str(project.tables / f'{t}.parquet'))})")
+    g = relate.connect(str(project.links), read_only=True) if engine == "cypher" else None
+    return Sources(project=project, engine=engine, con=con, g=g)
+
+
+def answer(project: Project, target: str, engine: str = "cypher") -> dict:
+    """The whole answer for target as a plain dict; "queries" holds the engine's queries."""
+    start = time.perf_counter()
+    if not (project.tables / "commits.parquet").is_file():
+        raise UserError(f"no store at {project.store} yet; run echtpy ingest first")
+    if engine == "cypher" and not project.links.is_file():
+        raise UserError(f"no links file at {project.links}; run echtpy ingest, or answer from the tables with --sql")
+    t = resolve(project, target)
+    if t["kind"] == "error":
+        raise UserError("why for errors is not built yet")
+    src = _open(project, engine)
+    try:
+        blame_ms = 0.0
+        if t["kind"] == "text":
+            out = text_answer(src, target)
+        else:
+            out = _empty(t, engine)
+            path, commit_hash = t.get("path"), t.get("hash")
+            if t["kind"] == "line":
+                b0 = time.perf_counter()
+                b = blame(project, path, t["line"])
+                blame_ms = (time.perf_counter() - b0) * 1000
+                commit_hash = b["hash"]
+                out["line"] = {"path": path, "number": t["line"], "text": b["text"], "commit": commit_hash}
+            facts = FACTS[engine](src, commit_hash, path)
+            if commit_hash is None:
+                texts = _prompt_texts(src, [e["run_id"] for e in facts["file_edits"]])
+                out["edits"] = [{"session": e["session"], "run_id": e["run_id"], "index": e["index"],
+                                 "time": _iso(e["last_ms"]), "edits": e["n"], "tool_calls": e["tool_calls"],
+                                 "prompt": texts.get(e["run_id"])} for e in facts["file_edits"]]
+            else:
+                if facts["commit"] is None:
+                    raise UserError(f"commit {commit_hash[:7]} is not in the store; run echtpy ingest")
+                out |= _commit_part(src, facts)
+                if t["kind"] == "line" and facts["made"]:
+                    out["exact_edit"] = exact_edit(src, out["line"]["text"], facts["edited"], facts["commit"]["ms"])
+        out["ms"] = {"blame": round(blame_ms, 3), "query": round(src.query_ms, 3),
+                     "total": round((time.perf_counter() - start) * 1000, 3)}
+        out["queries"] = src.queries
+        return out
+    finally:
+        src.con.close()
+        if src.g is not None:
+            src.g.close()
+
+
+# ---- text output ----------------------------------------------------------------------------
+
+def _one_line(text: str | None) -> str:
+    s = " ".join((text or "").split())
+    return s if len(s) <= SHOWN else s[:SHOWN - 3] + "..."
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _minute(iso: str | None) -> str:
+    return "time unknown" if iso is None else iso[:10] + " " + iso[11:16] + " UTC"
+
+
+def _session_line(s: dict) -> str:
+    return f"Session {s['id'][:8]}  {s['date']}, {_plural(s['prompts'], 'prompt')}"
+
+
+def _render_text(a: dict) -> str:
+    hits = a["hits"]
+    if not hits:
+        return f"Text \"{a['target']}\": nothing matched in prompts, commit messages or errors"
+    out = [f"Text \"{a['target']}\": {_plural(len(hits), 'hit')}, newest first"]
+    for h in hits:
+        if h["kind"] == "error":
+            out.append(f"  Error {h['id']}  {h['type']}  \"{_one_line(h['message'])}\"  "
+                       f"at {h['file']}:{h['line']}  {_minute(h['time'])}")
+        elif h["kind"] == "prompt":
+            s = h["session"]
+            of = f" of {s['prompts']}" if s else ""
+            out.append(f"  Prompt {h['index']}{of}  \"{_one_line(h['text'])}\"  {_minute(h['time'])}")
+            out.append(f"    in {_session_line(s)}" if s else "    in no session")
+            out += [f"    -> Commit {c['short']}  \"{c['subject']}\"  {_minute(c['time'])}" for c in h["commits"]]
+            if s and not h["commits"]:
+                out.append("    -> no commit by this session after this prompt")
+        else:
+            c, s = h["commit"], h["session"]
+            out.append(f"  Commit {c['short']}  \"{c['subject']}\"  {_minute(c['time'])}")
+            if s is None:
+                out.append("    no session in the history made this commit")
+                continue
+            out.append(f"    <- {_session_line(s)}  (rule: {h['made']['rule']})")
+            by = next((p for p in h["prompts"] if p["made_commit"]), None)
+            if by:
+                out.append(f"    <- Prompt {by['index']} of {s['prompts']}  \"{_one_line(by['text'])}\"")
+    return "\n".join(out)
+
+
+def render(a: dict) -> str:
+    """The answer as the lines a person reads."""
+    if a["kind"] == "text":
+        return _render_text(a)
+    out = []
+    arrow = "  <- " if a["line"] else ""
+    if a["line"]:
+        out.append(f"Line {a['line']['number']} of {a['line']['path']}")
+        if a["line"]["commit"] is None:
+            out.append("  <- not committed yet")
+            out.append(f"Runs that edited {a['line']['path']}, newest first:")
+            for e in a["edits"]:
+                prompt = f"prompt {e['index']}" if e["index"] is not None else "no prompt"
+                out.append(f"  {_minute(e['time'])}  session {e['session'][:8]}  {prompt}  "
+                           f"\"{_one_line(e['prompt'])}\"")
+            if not a["edits"]:
+                out.append("  none: no run in the history edited this file")
+            return "\n".join(out)
+    c, s = a["commit"], a["session"]
+    out.append(f"{arrow}Commit {c['short']}  \"{c['subject']}\"  {_minute(c['time'])}")
+    ids = f"ids: commit={c['hash']}"
+    if s is None:
+        out.append("     no session in the history made this commit")
+    else:
+        out.append(f"  <- Session {s['id'][:8]}  {s['date']}, {_plural(s['prompts'], 'prompt')}  "
+                   f"(rule: {a['made']['rule']})")
+        by = a["made_by"]
+        if by:
+            text = next(p["text"] for p in a["prompts"] if p["made_commit"])
+            out.append(f"  <- Prompt {by['index']} of {s['prompts']}  \"{_one_line(text)}\"")
+        else:
+            out.append(f"  <- Prompt ? of {s['prompts']}  (no prompt started before the commit)")
+        e = a["exact_edit"]
+        if e and e["found"]:
+            out.append(f"     exact edit: found ({e['tool']}, tool call {e['tool_call_id']}, prompt {e['index']})")
+        elif e:
+            out.append(f"     exact edit: not found: {e['reason']}")
+        for k in a["continues"]:
+            out.append(f"     continues session {k['session'][:8]} (via commit {k['via'][:7]})")
+        out.append("Prompts in this session up to the commit:")
+        for p in a["prompts"]:
+            out.append(f"  {'*' if p['made_commit'] else ' '}{p['index']:>3}. {_one_line(p['text'])}")
+        ids += f" session={s['id']} run={by['run_id'] if by else '-'}"
+    files = a["changed"]["files"]
+    out.append(f"Files the commit changed: {len(files)}")
+    out += [f"  {f}" for f in files[:MAX_FILES]]
+    if len(files) > MAX_FILES:
+        out.append(f"  ... and {len(files) - MAX_FILES} more")
+    out.append(ids)
+    return "\n".join(out)
+
+
+def _sql_value(v) -> str:
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, str):
+        return store.literal(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(_sql_value(x) for x in v) + "]"
+    return str(v)
+
+
+def render_queries(project: Project, queries: list[dict]) -> str:
+    """Each query with its parameters, ready to paste into relate or duckdb."""
+    out = []
+    for q in queries:
+        out += [f"query ({q['engine']}):", q["query"], f"params: {json.dumps(q['params'])}"]
+        # One line, so it pastes into a shell whole; no string literal in a query holds a run of spaces.
+        one_line = " ".join(q["query"].split())
+        if q["engine"] == "cypher":
+            params = " ".join(f"--param {shlex.quote(f'{k}={json.dumps(v)}')}" for k, v in q["params"].items())
+            out.append(f"paste: relate query --database {shlex.quote(str(project.links))} --read-only {params} "
+                       f"{shlex.quote(one_line)}")
+        else:
+            # views.sql names the tables relative to the store's parent directory.
+            args = ", ".join(f"{k} := {_sql_value(v)}" for k, v in q["params"].items())
+            sql = f"PREPARE q AS {one_line}; EXECUTE q({args});"
+            out.append(f"paste: cd {shlex.quote(str(project.store.parent))} && "
+                       f"duckdb -init {shlex.quote(f'{project.store.name}/views.sql')} -c {shlex.quote(sql)}")
+    return "\n".join(out)

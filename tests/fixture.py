@@ -113,6 +113,63 @@ EXPECTED_RELATIONSHIPS = {
     "READ": 3,      # S1 prompt: app.py. S1 /review (subagent): store.py. S2 first prompt: web/index.html
 }
 
+# echtpy why, per commit: (session, rule, number of the prompt that made it, prompts in the
+# session up to the commit, the session's total prompts, sessions it continues), or None when
+# no session made it. Every session's first human prompt is prompt 1; S1's /review (prompt 2)
+# and S2's "now run the tests" (prompt 2) came after their commits.
+EXPECTED_WHY_COMMITS = {
+    "C1": None,
+    "C2": (S1, "hash_in_output", 1, 1, 2, []),
+    "C3": (S2, "commit_call_window", 1, 1, 2, [S1]),
+    "C4": (S3, "shell_call_window", 1, 1, 1, []),
+    "C5": None,
+}
+# echtpy why, per line of the work tree at C5: (commit, line text, exact edit). The exact edit
+# is the name of the tool call that wrote the text, or the reason it was not found, or None
+# when no session made the commit. Every Edit in the transcripts writes "b", so only S1's
+# Write of store.py carries real text.
+EXPECTED_WHY_LINES = {
+    "store.py:2": ("C2", "    return sum(prices) / len(prices)", "s1_write"),
+    "app.py:3": ("C3", "from store import total",
+                 "the session edited the file 1 time but none wrote this text"),
+    "store.py:6": ("C4", "    return len(items)",
+                   "the session edited the file 1 time but none wrote this text"),
+    "README.md:3": ("C5", "A tiny shop.", None),
+}
+# A line added to store.py and not committed: the runs that edited store.py, newest first.
+EXPECTED_WHY_UNCOMMITTED_STORE = [(S3, "s3_prompt"), (S1, "s1_prompt")]
+# echtpy why for text: the hits, newest first, as (kind, name): a run name for a prompt, C1..C5
+# for a commit, an error id. Searched: human prompts, commit subject and body, error messages.
+# "t" is in more than five of them; the five newest are the error at 12-07 11:00, C4 (09:00:05),
+# S3's prompt (09:00:02), S2's second prompt (12-06 15:00:11) and C3 (15:00:08).
+EXPECTED_WHY_TEXT = {
+    "store module": [("prompt", "s1_prompt")],
+    "total function": [("prompt", "s1_prompt")],        # S2's prompt has "total" but not "function"
+    "show total": [("commit", "C3"), ("prompt", "s2_prompt1")],
+    "add count": [("commit", "C4")],
+    "ADD Count": [("commit", "C4")],
+    "claude-session": [("commit", "C3")],               # in C3's body, as a trailer
+    "division": [("error", ERR_BLAMED)],
+    "'x'": [("error", ERR_UNKNOWN)],
+    "T": [("error", ERR_UNKNOWN), ("commit", "C4"), ("prompt", "s3_prompt"), ("prompt", "s2_prompt2"),
+          ("commit", "C3")],
+    "zebra": [],
+    "store zebra": [],
+    "%": [],
+    "'; DROP TABLE commits; --": [],
+    '"total': [],
+    "a\\b": [],
+}
+# A text that finds only one prompt -> (that prompt, the commits its session made from the
+# prompt's start on).
+EXPECTED_WHY_PROMPT_COMMITS = {
+    "store module": ("s1_prompt", ["C2"]),
+    "command-name review": ("s1_review", []),
+    "make the page": ("s2_prompt1", ["C3"]),
+    "run the tests": ("s2_prompt2", []),
+    "cut a release": ("s3_prompt", ["C4"]),
+}
+
 
 @dataclass
 class Fixture:
@@ -184,8 +241,9 @@ def build(root: Path) -> Fixture:
     fx.runs["s1_prompt"] = s1.prompt("add a store module with a total function")      # 14:00:01
     s1.assistant([text_block("Reading the app first.")])                                # :02
     s1.tool("Read", {"file_path": f"{r}/app.py"}, "app", tool_use_result=read_result(f"{r}/app.py"))  # :03-:04
-    s1.tool("Write", {"file_path": f"{r}/store.py", "content": STORE_V1}, "File created.",
-            tool_use_result=write_result(f"{r}/store.py", STORE_V1))                    # :05-:06
+    fx.tool_calls["s1_write"] = s1.tool("Write", {"file_path": f"{r}/store.py", "content": STORE_V1},
+                                        "File created.",
+                                        tool_use_result=write_result(f"{r}/store.py", STORE_V1))  # :05-:06
     s1.tool("Read", {"file_path": "/etc/hosts"}, "hosts", tool_use_result=read_result("/etc/hosts"))  # :07-:08
     c["C2"] = _commit(fx.repo, {"store.py": STORE_V1}, "add store", datetime(2026, 12, 6, 14, 0, 9))
     fx.tool_calls["s1_commit"] = s1.bash_commit("git add store.py && git commit -m 'add store'",
