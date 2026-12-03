@@ -66,7 +66,7 @@ Three tiers. Each one is rebuilt from the one before it, so deleting the tables 
 
 `echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.4 s. It builds new files aside and renames them over the old ones, so a reader never sees a half-written store.
 
-**Inside a run the data is tables.** One row per prompt (`agent_runs`), per model message (`agent_traces`), per model request (`api_calls`), per tool call (`tool_calls`) and per file a tool call read or changed (`file_touches`). Git gives `commits` and `commit_files`. The app's error log gives `errors`.
+**Inside a run the data is tables.** One row per prompt (`agent_runs`), per model message (`agent_traces`), per model request (`api_calls`), per tool call (`tool_calls`) and per file a tool call read or changed (`file_touches`). Git gives `commits` and `commit_files`. The app's error log gives `errors`. Meeting transcripts and the tasks made from them give `meetings`, `segments`, `tasks` and `task_refs`.
 
 **Between runs the data is links.** The graph holds what connects one session's work to another's:
 
@@ -79,6 +79,10 @@ Three tiers. Each one is rebuilt from the one before it, so deleting the tables 
 (:Error)-[:AT {line, function}]->(:File)
 (:Error)-[:BLAMES]->(:Commit)
 (:Session)-[:CONTINUES {via}]->(:Session)
+(:Meeting)-[:SAID]->(:Segment)            a segment is one speaker's turn in a meeting
+(:Task)-[:FROM]->(:Segment)               a task is made from one sentence, by hand
+(:Run)-[:CITES]->(:Task)                  the prompt names the task id
+(:Commit)-[:FOR]->(:Task)                 the commit message names the task id
 ```
 
 Every node carries the key of its table row. Rows read from transcripts and from the error log carry the file and line of the raw record they came from, and commits carry their hash. So an answer can be traced back to the raw record.
@@ -127,6 +131,37 @@ Line 86 of tally/invoice.py: 1 earlier version
 
 Git does the walking: blame the line, read what the commit replaced, pick the replaced line most like it, blame that one, and repeat. The store gives each commit's session and prompt. The walk follows a rename, stops at a merge commit, stops when none of the replaced lines is at least half alike, and stops after 25 versions. Most lines have no earlier version at all: 92 to 97% of them on the real project measured before building.
 
+### One step further back: the sentence in a meeting
+
+Work for a client often starts as one sentence in a call. echtpy can keep that sentence and tie the work to it. No model reads the meeting and nothing is guessed: a person, or the agent, picks the sentence and names the task.
+
+```
+echtpy meetings add call.json                 # a transcript file, in the shape Superwhisper prints
+echtpy ingest
+echtpy meetings show mtg-2026                 # every turn, with the id to copy
+echtpy tasks add --from seg_mtg-2026_1 "Round totals per currency"     # prints task_1a2b3c4d
+```
+
+Then name the task id in a prompt or in a commit message. After the next `ingest`, `why` walks past the prompt to the task and the sentence:
+
+```
+$ echtpy why err_00000000f1
+Error err_00000000f1  KeyError: 'JPY'  2026-12-09 10:30 UTC
+  at money.py:5 in round_total  (version f406d9f, clean tree)
+  <- Commit f406d9f  "round totals"  2026-12-09 09:00 UTC
+  <- Session 11111111  2026-12-09, 1 prompt  (rule: hash_in_output)
+  <- Prompt 1 of 1  "round totals per currency, see task_1a2b3c4d"
+  <- Task task_1a2b3c4d  "Round totals per currency"
+  <- Meeting "Weekly call with the shop"  2026-12-01  [00:03] Dana: "We bill in dollars and euros, two decimals each."
+     exact edit: found (Write, tool call toolu_14cb09a6523c50cab2594d1d, prompt 1)
+```
+
+`echtpy why task_1a2b3c4d` goes the other way: from the task to the prompts that cite it and the commits made for it. `echtpy tasks` lists every task with its sentence.
+
+**This part is not in the demo.** The demo has no meeting, and the walk above is the invented project that `tests/test_why_tasks.py` builds and checks line by line, on both engines. It has not been run on a real meeting.
+
+**What is kept from a transcript.** Only the meeting's id, title and time, and each speaker's turns. Attendees and their email addresses, the summary, private notes and word timings are dropped before anything is written (`tests/test_meetings.py` plants them and checks they are gone). The kept file sits in `.echtpy-log/meetings/`, which `echtpy init` git-ignores. Speaker names and what was said are still private: do not publish them.
+
 ## Which Relate store mode, and why
 
 A **single-file store**, opened in embedded mode through the `relate-db` Python package: `.echtpy/links.rl`. The committed one for the demo is `demo/.echtpy/links.rl` (36 KB).
@@ -142,8 +177,10 @@ The tables are Parquet files and not one DuckDB file for the same kind of reason
 | Command | What it does |
 |---|---|
 | `echtpy ingest` | Rebuilds tables and links for the current project. Safe to re-run |
-| `echtpy why <file:line \| commit \| error \| err_id \| "text">` | Prints the walk, with ids. No model. `--json`, `--sql`, `--show-query`, and `--history` for a line |
+| `echtpy why <file:line \| commit \| error \| err_id \| task_id \| "text">` | Prints the walk, with ids. No model. `--json`, `--sql`, `--show-query`, and `--history` for a line |
 | `echtpy init` | Adds a short block to the project's `CLAUDE.md` so the agent knows where the memory is, git-ignores the store, and copies the error hook |
+| `echtpy meetings [add FILE \| show ID]` | Lists the meeting transcripts, adds one, or prints one turn by turn with its segment ids. `--json` |
+| `echtpy tasks [add --from SEGMENT "title"]` | Lists tasks with their sentence, prompts and commits, or makes one from a sentence. `--json` |
 | `echtpy ask "<question>"` | A small model loop with read-only tools over the store. Needs `ANTHROPIC_API_KEY` |
 | `echtpy eval [questions.json]` | Grades the recorded runs of two toolsets and replays their queries. No key. `--live` runs them again |
 | `echtpy gate PATH...` | Fails when files hold secrets or private data |
@@ -272,7 +309,7 @@ The gate reads text files, every cell of every Parquet file, every property in a
 
 Before it was trusted, the gate was shown to fail: a key-shaped string planted in a transcript, a Parquet cell, a graph property and a bundled commit is found in each (`tests/test_gate.py`, `tests/test_committed_demo.py`). The committed demo passes with the real model key as the value to hunt for.
 
-On the committed demo the gate reads 64 files: 1,035 lines of text, 8,393 Parquet cells, 237 graph values and 42 git objects. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`.
+On the committed demo the gate reads 68 files: 1,039 lines of text, 8,393 Parquet cells, 237 graph values and 42 git objects. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`.
 
 ## Limits
 
@@ -283,6 +320,8 @@ Said plainly, because they decide whether this is useful to you.
 - **The exact edit is best effort.** Files written by shell commands have no exact edit.
 - **Code that was never committed cannot be blamed.** If the failing file was new and not yet added when the app ran, `why` says so and names no commit. The hook's "uncommitted changes" flag does not count new files.
 - **A re-raised error is logged with the frames of the outer error.** Only frames inside the repo are kept.
+- **Meetings and tasks are tested, not demonstrated.** They run on an invented project in the tests. The demo has none, and no real meeting has been through them. Only the Superwhisper transcript shape is read. A segment id uses the first 8 characters of the meeting id, so two meetings that share those are refused.
+- **A task is tied to work only by its id.** If the id is in neither the prompt nor the commit message, there is no link. Nothing reads the meeting to find tasks.
 - **Python apps only** for the error hook. `why` for lines, commits and text works for any language.
 - **Claude Code only.** The transcript format is Claude Code's, and it is not a documented, stable format. Tested with Claude Code 2.1.334.
 - **The gate is a net, not a proof.** It does not find a secret that is split across lines, encoded or compressed inside a file it reads as text. It matches key shapes at the start of a word.

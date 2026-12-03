@@ -15,14 +15,14 @@ from echtpy import cli, schema
 S5 = "11111111-0000-4000-8000-000000000005"
 MEETING_ID = "mtg-2026-12-01-kickoff"
 PREFIX = "seg_mtg-2026"
-PLANTED = ["ana.private@client.invalid", "PRIVATE-NOTE-PLANTED-42", "SUMMARY-PLANTED-77",
+PLANTED = ["ana.private@example.invalid", "PRIVATE-NOTE-PLANTED-42", "SUMMARY-PLANTED-77",
            "INDEXED-PLANTED-9", "EXTRA-PLANTED-5", "WORD-PLANTED-3", "123456"]
 MEETING = {
     "id": MEETING_ID,
     "datetime": "2026-12-01T15:00:00-06:00",
     "title": "Kickoff with the shop owner",
     "speakers": [{"number": 0, "name": "Ana"}, {"number": 1, "name": "Ben"}],  # speaker 2 has no name
-    "attendees": [{"name": "Ana", "email": "ana.private@client.invalid"}],
+    "attendees": [{"name": "Ana", "email": "ana.private@example.invalid"}],
     "summary": "SUMMARY-PLANTED-77",
     "privateNotes": "PRIVATE-NOTE-PLANTED-42",
     "indexedSpeakerNames": ["INDEXED-PLANTED-9"],

@@ -146,6 +146,12 @@ So the case for the graph is the path as the answer, one file to ship, and a que
 
 These slip first. Items 2 and 3 are also the two things a judge cannot run without accounts.
 
+Built on 2026-12-02, after every check of the must-haves passed:
+
+- Item 1: `echtpy why <file:line> --history`. Git walks the line back; the store gives each version's commit, session and prompt.
+- Item 2: `echtpy meetings add FILE` keeps a Superwhisper transcript with only its id, title, time and speaker turns. `echtpy tasks add --from <segment> "title"` logs a task. A prompt or a commit message that names the task id is tied to it. New tables `meetings`, `segments`, `tasks` and `task_refs`; new links `SAID`, `FROM`, `CITES` and `FOR`. `why` walks on to the task and the sentence, and `why task_<id>` goes the other way. It is tested on an invented project and is not in the demo.
+- Item 3, the Todoist mirror, is not built. It needs an account token, and it cannot be checked without writing to a real account.
+
 **Cut for now**
 
 Extraction models (GLiNER, Jev), a custom MCP server, vector search, Rust, DuckDB's Quack server, the walk through shared files, hosted copies for judges.
