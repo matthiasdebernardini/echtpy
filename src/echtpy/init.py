@@ -20,6 +20,7 @@ echtpy keeps every Claude Code session, prompt, tool call, commit and app error 
 - Links are one Relate file, `.echtpy/links.rl`. Query it read-only: `relate query --database .echtpy/links.rl --read-only "MATCH (c:Commit) RETURN count(c)"`.
 - Put `import echtpy_hook` at the app's entry point so every uncaught error, in any thread, is logged to `.echtpy-log/errors.jsonl`; where the app catches an error itself, and in the function a multiprocessing child runs, call `echtpy_hook.record(*sys.exc_info())` in that handler. Then `echtpy why error` explains the latest one.
 - `echtpy_hook.py` must stay at the project root, so the import works only with the root on `sys.path`: start the app from the root as `python -m package.module` or as a script at the root. For an entry script in a subdirectory, run it with `PYTHONPATH=.` from the root.
+- Change files with the Edit and Write tools, not with shell redirection (`cat > file`, `sed -i`): echtpy can then name the exact edit and the prompt behind a line. A shell command does not say which files it writes.
 - Never edit `.echtpy/` by hand: it is rebuilt from the transcripts, git history and error log.
 """
 

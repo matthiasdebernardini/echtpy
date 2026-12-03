@@ -105,6 +105,10 @@ EXPECTED_TABLES = {
     "commit_sessions": 3,   # C2, C3, C4
     "session_continues": 1, # S2 -> S1
     "errors": 2,
+    "ask_runs": 0,          # the fixture records no echtpy ask runs
+    "ask_traces": 0,
+    "ask_api_calls": 0,
+    "ask_tool_calls": 0,
 }
 EXPECTED_NODES = {"Commit": 5, "Error": 2, "File": 4, "Run": 6, "Session": 3}
 EXPECTED_RELATIONSHIPS = {

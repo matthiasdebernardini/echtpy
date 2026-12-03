@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from echtpy import demo, ingest, init, project, why
+from echtpy import ask, demo, evaluate, ingest, init, project, why
 
 GLOBAL_OPTIONS = ("repo", "store", "log", "transcripts", "recorded_root")
 
@@ -28,6 +28,21 @@ def parser() -> argparse.ArgumentParser:
     w.add_argument("--json", action="store_true", help="print the whole answer as one JSON object")
     w.add_argument("--sql", action="store_true", help="answer from the Parquet tables alone, without the links file")
     w.add_argument("--show-query", action="store_true", help="print the queries and parameters behind the answer")
+    a = sub.add_parser("ask", help="answer a question about the project's history with a model and read-only tools")
+    a.add_argument("question", help="the question, in quotes")
+    a.add_argument("--toolset", choices=list(ask.TOOLSETS), default="graph-first",
+                   help="the tools the model gets (default: graph-first)")
+    a.add_argument("--model", default=ask.MODEL, metavar="ID", help=f"model id (default: {ask.MODEL})")
+    a.add_argument("--json", action="store_true", help="print the result as one JSON object")
+    e = sub.add_parser("eval", help="compare the toolsets of ask on questions with known answers, "
+                                    "from the recorded runs (or new ones with --live)")
+    e.add_argument("questions", nargs="?", type=Path, metavar="QUESTIONS",
+                   help=f"a JSON list of questions (default under echtpy demo: demo/{demo.QUESTIONS})")
+    e.add_argument("--live", action="store_true", help="run every question on both toolsets first (needs a key)")
+    e.add_argument("--model", default=ask.MODEL, metavar="ID", help=f"model id for --live (default: {ask.MODEL})")
+    e.add_argument("--max-usd", type=float, default=10, metavar="N",
+                   help="with --live, stop once the estimated dollars spent pass N (default: 10)")
+    e.add_argument("--json", action="store_true", help="print the numbers as one JSON object")
     sub.add_parser("init", help="tell the project's CLAUDE.md where the memory is, and git-ignore it")
     # No option prefix that anyone types, so REMAINDER also takes options that come first
     # ("demo --log x ingest"), and the inner parse can refuse them.
@@ -51,6 +66,11 @@ def print_summary(summary: dict) -> None:
     print("nodes: " + (", ".join(f"{k}={v}" for k, v in summary["nodes"].items()) or "none"))
     print("relationships: " + (", ".join(f"{k}={v}" for k, v in summary["relationships"].items()) or "none"))
     print("seconds: " + ", ".join(f"{k}={v:.2f}" for k, v in summary["seconds"].items()))
+
+
+def need_store(proj: project.Project) -> None:
+    if not (proj.links.is_file() and (proj.tables / "sessions.parquet").is_file()):
+        raise SystemExit(f"echtpy: no store at {proj.store}; run echtpy ingest first")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -83,7 +103,10 @@ def run(args: argparse.Namespace) -> None:
         if args.command == "demo" or any(getattr(a, o) for a in (outer, args) for o in GLOBAL_OPTIONS):
             raise SystemExit("echtpy: demo sets every path itself; leave out --repo, --store, --log, "
                              "--transcripts and --recorded-root")
-        proj = demo.project(Path.cwd())
+        demo_dir = demo.directory(Path.cwd())
+        proj = demo.project(demo_dir)
+        if args.command == "eval" and args.questions is None:
+            args.questions = demo_dir / demo.QUESTIONS
     else:
         proj = project.resolve(repo=args.repo, store=args.store, log=args.log,
                                transcripts=args.transcripts, recorded_root=args.recorded_root)
@@ -107,6 +130,31 @@ def run(args: argparse.Namespace) -> None:
             if args.show_query:
                 print()
                 print(why.render_queries(proj, queries))
+    elif args.command == "ask":
+        need_store(proj)
+        result = ask.run(proj, args.question, ask.client(), toolset=args.toolset, model=args.model)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(result["answer"] if result["answer"] is not None else f"(no answer: {result['status']})")
+            for e in result["evidence"]:
+                print(e)
+            print(f"run {result['run_id']}: {result['steps']} steps, {result['tool_calls']} tool calls, "
+                  f"{result['seconds']:.1f} s; record {result['record']}")
+    elif args.command == "eval":
+        if args.questions is None:
+            raise SystemExit("echtpy: give the question file (a JSON list of questions)")
+        need_store(proj)
+        questions = evaluate.load_questions(args.questions)
+        finished = True
+        if args.live:
+            evaluate.answers(proj, questions)  # a bad question file stops before anything is spent
+            finished = evaluate.live(proj, questions, ask.client(), args.model, args.max_usd)
+            ingest.run(proj)
+        rep = evaluate.report(proj, questions)
+        print(json.dumps(rep, ensure_ascii=False) if args.json else evaluate.render(rep))
+        if not finished:
+            raise SystemExit(1)
     elif args.command == "init":
         for line in init.run(proj):
             print(line)

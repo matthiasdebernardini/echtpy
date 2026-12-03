@@ -619,6 +619,28 @@ def test_dirty_error_on_a_line_never_committed_names_no_commit(fx, capsys, file,
     ]
 
 
+def test_clean_error_in_a_file_not_committed_yet_says_so(fx, capsys):
+    """The hook leaves untracked files out of "dirty", so a new file that was never added
+    fails on a clean tree at a version that does not hold it. That version is known."""
+    error = uncommitted_error(fx, "err_00000000e2", 1, "new.py", 4) | {"dirty": False}
+    error["frames"][-1]["text"] = "    return x"
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(error) + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = answer(fx, capsys, "err_00000000e2")
+    assert a["commit"] is None and a["line"] == {"path": "new.py", "number": 4, "text": None, "commit": None}
+    _, sql, _ = run(fx, capsys, "err_00000000e2", "--json", "--sql")
+    assert json.loads(sql)["line"] == a["line"]
+    _, out, _ = run(fx, capsys, "err_00000000e2")
+    c5 = fx.commits["C5"][:7]
+    assert out.splitlines()[1:3] == [
+        f"  at new.py:4 in count  (version {c5}, clean tree)",
+        f"  the code that ran was not committed yet: line 4 of new.py at {c5} does not exist (a new file that "
+        "was never added does not count as an uncommitted change), so no commit is blamed",
+    ]
+
+
 @pytest.mark.parametrize("line, why_not", [
     (5, "is not the line that ran"),  # uncommitted changes moved it down one line
     (9, "does not exist"),            # past the end of C5's store.py

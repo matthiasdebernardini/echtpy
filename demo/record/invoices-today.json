@@ -1,0 +1,5 @@
+[
+  {"customer": "Kobe Trading", "currency": "JPY", "lines": [{"qty": 3, "unit_price": 1200}, {"qty": 1, "unit_price": 450}]},
+  {"customer": "Acme", "currency": "USD", "lines": [{"qty": 2, "unit_price": 19.99}]},
+  {"customer": "Brise", "currency": "EUR", "lines": [{"qty": 5, "unit_price": 7.5}]}
+]

@@ -39,7 +39,8 @@ def test_block_is_about_ten_lines_and_names_the_commands():
                  "duckdb -init .echtpy/views.sql",
                  "relate query --database .echtpy/links.rl --read-only", "by hand",
                  "import echtpy_hook", ".echtpy-log/errors.jsonl",
-                 "echtpy_hook.record(*sys.exc_info())", "echtpy why error"):
+                 "echtpy_hook.record(*sys.exc_info())", "echtpy why error",
+                 "Edit and Write tools"):
         assert must in BLOCK
 
 

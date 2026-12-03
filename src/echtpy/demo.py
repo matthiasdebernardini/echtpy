@@ -8,23 +8,30 @@ from echtpy import project as projects
 from echtpy.project import Project
 
 NOT_A_CLONE = "echtpy: no demo here; run echtpy demo from a clone of echtpy, which has demo/app.bundle"
+QUESTIONS = "questions.json"
+APP = "demo-app"
 
 
-def project(cwd: Path) -> Project:
-    """The demo as a project, unpacking its git history first so git blame works."""
+def directory(cwd: Path) -> Path:
+    """The demo/ directory of the echtpy clone that holds cwd."""
     out = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=cwd,
                          capture_output=True, text=True)
     if out.returncode != 0:
         raise SystemExit(NOT_A_CLONE)
     demo = Path(out.stdout.strip()) / "demo"
-    bundle, recorded = demo / "app.bundle", demo / "recorded.json"
-    if not (bundle.is_file() and recorded.is_file()):
+    if not ((demo / "app.bundle").is_file() and (demo / "recorded.json").is_file()):
         raise SystemExit(NOT_A_CLONE)
-    app = demo / "app"
+    return demo
+
+
+def project(demo: Path) -> Project:
+    """The demo as a project, unpacking its git history first so git blame works."""
+    # Beside demo/, not inside it: demo/ then holds only what is published, which the gate reads.
+    app = demo.parent / APP
     if not app.exists():
-        subprocess.run(["git", "clone", "-q", str(bundle), str(app)], check=True)
+        subprocess.run(["git", "clone", "-q", str(demo / "app.bundle"), str(app)], check=True)
         # stderr, so the answer on stdout stays parseable with --json.
         print(f"echtpy: unpacked the demo's git history into {app}", file=sys.stderr)
     return projects.resolve(repo=app, store=demo / ".echtpy", log=demo / ".echtpy-log",
                             transcripts=demo / "transcripts",
-                            recorded_root=json.loads(recorded.read_text())["recorded_root"])
+                            recorded_root=json.loads((demo / "recorded.json").read_text())["recorded_root"])

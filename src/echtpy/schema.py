@@ -30,8 +30,8 @@ TABLES: dict[str, dict] = {
             ("cache_read_input_tokens", "BIGINT"), ("output_tokens", "BIGINT"),
             ("estimated_cost_usd", "DOUBLE"), ("tool_call_count", "INTEGER"), ("subagent_count", "INTEGER"),
             ("cwd", "VARCHAR"), ("git_branch", "VARCHAR"), ("cc_version", "VARCHAR"),
-            ("entrypoint", "VARCHAR"), ("source", "VARCHAR"), ("toolset", "VARCHAR"),
-            ("source_file", "VARCHAR"), ("source_line", "INTEGER"),
+            ("entrypoint", "VARCHAR"), ("source", "VARCHAR"), ("source_file", "VARCHAR"),
+            ("source_line", "INTEGER"),
         ],
         "key": ("run_id",),
     },
@@ -124,6 +124,51 @@ TABLES: dict[str, dict] = {
             ("blame_commit", "VARCHAR"), ("source_line", "INTEGER"),
         ],
         "key": ("error_id",),
+    },
+    # echtpy ask's own runs, from <log>/asks/*.jsonl: the trace tables' shape with only the
+    # columns the loop fills. Kept apart from agent_runs so the loop never reads its own answers.
+    "ask_runs": {
+        "columns": [
+            ("run_id", "VARCHAR"), ("question_id", "VARCHAR"), ("prompt", "VARCHAR"),
+            ("final_response", "VARCHAR"), ("evidence", "VARCHAR[]"), ("total_iterations", "INTEGER"),
+            ("status", "VARCHAR"), ("stop_reason", "VARCHAR"), ("model", "VARCHAR"), ("toolset", "VARCHAR"),
+            ("started_at", "TIMESTAMP"), ("ended_at", "TIMESTAMP"), ("duration_ms", "BIGINT"),
+            ("api_calls", "INTEGER"), ("input_tokens", "BIGINT"), ("cache_creation_input_tokens", "BIGINT"),
+            ("cache_read_input_tokens", "BIGINT"), ("output_tokens", "BIGINT"),
+            ("estimated_cost_usd", "DOUBLE"), ("tool_call_count", "INTEGER"),
+            ("source_file", "VARCHAR"), ("source_line", "INTEGER"),
+        ],
+        "key": ("run_id",),
+    },
+    "ask_traces": {
+        "columns": [
+            ("id", "VARCHAR"), ("run_id", "VARCHAR"), ("iteration", "INTEGER"), ("timestamp", "TIMESTAMP"),
+            ("action", "VARCHAR"), ("tool_input", "VARCHAR"), ("query_result", "VARCHAR"),
+            ("claude_response", "VARCHAR"), ("tool_calls", "VARCHAR"), ("tool_name", "VARCHAR"),
+            ("thinking", "VARCHAR"),
+        ],
+        "key": ("id",),
+    },
+    "ask_api_calls": {
+        "columns": [
+            ("id", "VARCHAR"), ("run_id", "VARCHAR"), ("iteration", "INTEGER"), ("attempt", "INTEGER"),
+            ("started_at", "TIMESTAMP"), ("latency_ms", "BIGINT"), ("model", "VARCHAR"),
+            ("request_id", "VARCHAR"), ("stop_reason", "VARCHAR"), ("input_tokens", "BIGINT"),
+            ("cache_creation_input_tokens", "BIGINT"), ("cache_read_input_tokens", "BIGINT"),
+            ("output_tokens", "BIGINT"), ("estimated_cost_usd", "DOUBLE"), ("price_source", "VARCHAR"),
+            ("error", "VARCHAR"),
+        ],
+        "key": ("id",),
+    },
+    "ask_tool_calls": {
+        "columns": [
+            ("id", "VARCHAR"), ("run_id", "VARCHAR"), ("iteration", "INTEGER"), ("tool_name", "VARCHAR"),
+            ("tool_call_id", "VARCHAR"), ("tool_input", "VARCHAR"), ("output", "VARCHAR"),
+            ("output_rows", "INTEGER"), ("output_summary", "VARCHAR"), ("started_at", "TIMESTAMP"),
+            ("duration_ms", "BIGINT"), ("success", "BOOLEAN"), ("truncated", "BOOLEAN"),
+            ("result_chars", "BIGINT"), ("error_type", "VARCHAR"), ("error", "VARCHAR"),
+        ],
+        "key": ("id",),
     },
 }
 

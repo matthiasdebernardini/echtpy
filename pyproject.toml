@@ -7,6 +7,7 @@ dependencies = [
     "duckdb>=2.0,<3",
     "relate-db==1.5.0",
     "pyarrow",
+    "anthropic>=2.16.0",
 ]
 
 [project.scripts]

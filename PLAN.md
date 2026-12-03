@@ -39,7 +39,7 @@ It is an entry for the Relate by Neo4j Hackathon. Deadline: Friday 2026-12-11, 1
 
 ### Tables
 
-The four trace tables follow Hoyt Emerson's `duckdb-analytics-agent` (MIT licence; credit it in the README). They are filled from two sources: Claude Code's transcripts, and echtpy's own loop.
+The four trace tables follow Hoyt Emerson's `duckdb-analytics-agent` (MIT licence; credit it in the README). They are filled from Claude Code's transcripts. echtpy's own loop writes the same four shapes into separate tables (`ask_runs`, `ask_traces`, `ask_api_calls`, `ask_tool_calls`) that its tools cannot see, so one evaluation run can never read another run's answers. This was changed while building, on 2026-12-02: the first plan put both sources in the same four tables.
 
 | Table | One row is |
 |---|---|
@@ -48,13 +48,14 @@ The four trace tables follow Hoyt Emerson's `duckdb-analytics-agent` (MIT licenc
 | `agent_traces` | one model message (one loop step) |
 | `api_calls` | one request to the model, with tokens |
 | `tool_calls` | one action and its result |
+| `ask_runs`, `ask_traces`, `ask_api_calls`, `ask_tool_calls` | the same four shapes for `echtpy ask`'s own runs |
 | `file_touches` | one file a tool call read, edited or wrote |
 | `commits`, `commit_files` | from git |
 | `errors` | one error raised by the app being built |
 
 Views: `file_choices` (one row per run and file) and `replay` (the exact query of each loop step, ready to paste).
 
-Columns to add that the reference lacks: `session_id`, `agent_id`, `parent_run_id`, `prompt_kind`, `toolset`, working directory and git branch.
+Columns to add that the reference lacks: `session_id`, `agent_id`, `parent_run_id`, `prompt_kind`, working directory and git branch, and `toolset` on `ask_runs`.
 
 ### Links
 

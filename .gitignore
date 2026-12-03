@@ -17,4 +17,7 @@ fnox.local.toml
 /.echtpy-log/
 
 # The demo's history unpacked from demo/app.bundle by echtpy demo.
-/demo/app/
+/demo-app/
+
+# The model key for local runs. Never committed.
+.env

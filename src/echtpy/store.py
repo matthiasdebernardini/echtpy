@@ -5,6 +5,7 @@ file, so readers of the old Parquet files and links file are never blocked and
 a crash before publish leaves the old store whole.
 """
 import os
+import shlex
 import shutil
 from collections.abc import Iterable
 from pathlib import Path
@@ -88,13 +89,36 @@ def write_tables(con: duckdb.DuckDBPyConnection, build: Path) -> dict[str, int]:
     return counts
 
 
+def _shell_quoted(sql: str) -> str:
+    """SQL for shlex.quote of the string sql evaluates to: always single quotes."""
+    return f"'''' || replace({sql}, '''', '''\"''\"''') || ''''"
+
+
+def replay_sql(store: Path) -> str:
+    """One row per sql or cypher call of echtpy ask, with the command that runs its query again
+    from the store's parent directory, in the form why.render_queries prints. A call that did
+    not succeed has no command: the fences may have refused it, and the duckdb command line
+    runs without them."""
+    # The query goes unchanged: squeezing it to one line would change its string literals and
+    # end a -- comment early, and a single-quoted shell string holds newlines anyway.
+    query = "tool_input->>'query'"
+    duckdb_cmd = literal(f"duckdb -init {shlex.quote(f'{store.name}/views.sql')} -c ")
+    relate_cmd = literal(f"relate query --database {shlex.quote(f'{store.name}/links.rl')} --read-only ")
+    return f"""SELECT run_id, iteration, tool_call_id, tool_name, success, tool_input->>'query' AS query,
+  CASE WHEN success THEN CASE tool_name WHEN 'sql' THEN {duckdb_cmd} ELSE {relate_cmd} END
+    || {_shell_quoted(query)} END AS command
+FROM ask_tool_calls WHERE tool_name IN ('sql', 'cypher')"""
+
+
 def views_sql(store: Path) -> str:
-    """One view per table plus file_choices, with paths relative to the store's parent directory."""
+    """One view per table plus file_choices and replay, with paths relative to the store's parent
+    directory."""
     lines = []
     for t in schema.TABLE_NAMES:
         path = literal(f"{store.name}/tables/{t}.parquet")
         lines.append(f"CREATE OR REPLACE VIEW {t} AS SELECT * FROM {path};")
     lines.append(f"CREATE OR REPLACE VIEW file_choices AS {schema.FILE_CHOICES_SQL.strip()};")
+    lines.append(f"CREATE OR REPLACE VIEW replay AS {replay_sql(store)};")
     return "\n".join(lines) + "\n"
 
 

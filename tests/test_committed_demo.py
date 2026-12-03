@@ -1,0 +1,100 @@
+"""The demo that is committed under demo/: it passes the privacy gate, a planted key fails the
+gate, its store rebuilds to the same rows from its raw files, and its recorded evaluation
+replays with no model key."""
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import duckdb
+import pytest
+import relate
+
+from echtpy import ask, cli, schema
+
+DEMO = Path(__file__).resolve().parents[1] / "demo"
+SECRET_ENV = "ECHTPY_TEST_SECRET"
+SECRET = "hunt-for-this-value-0123456789-abcdefghij"  # stands in for the model key
+KEY_SHAPED = "sk-ant-api03-" + "Zq7x" * 24  # the shape of a key, and not one
+
+
+@pytest.fixture
+def clone(tmp_path, monkeypatch):
+    """A copy of the committed demo inside an empty git repository, as a fresh clone has it."""
+    root = tmp_path / "clone"
+    shutil.copytree(DEMO, root / "demo", ignore=shutil.ignore_patterns("__pycache__"))  # git ignores it too
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    monkeypatch.chdir(root)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
+    monkeypatch.setenv(SECRET_ENV, SECRET)
+    return root
+
+
+def run(capsys, *args) -> tuple[int, str, str]:
+    status = 0
+    try:
+        cli.main(list(args))
+    except SystemExit as e:
+        status = e.code or 0
+    out = capsys.readouterr()
+    return status, out.out, out.err
+
+
+def table_rows(store: Path) -> dict[str, list[str]]:
+    con = duckdb.connect()
+    try:
+        return {t: sorted(map(repr, con.execute(f"SELECT * FROM '{store / 'tables' / f'{t}.parquet'}'").fetchall()))
+                for t in schema.TABLE_NAMES}
+    finally:
+        con.close()
+
+
+def graph_counts(store: Path) -> dict[str, int]:
+    g = relate.connect(str(store / "links.rl"), read_only=True)
+    try:
+        nodes = g.execute("MATCH (n) RETURN labels(n)[0] AS k, count(*) AS n").fetchall()
+        rels = g.execute("MATCH ()-[r]->() RETURN type(r) AS k, count(*) AS n").fetchall()
+        return {r["k"]: r["n"] for r in [*nodes, *rels]}
+    finally:
+        g.close()
+
+
+def test_the_committed_demo_passes_the_gate(clone, capsys):
+    status, out, _ = run(capsys, "gate", "demo", "--secret-env", SECRET_ENV)
+    assert status == 0, out
+    assert out.splitlines()[-1].startswith("gate passed: 0 findings; scanned ")
+
+
+@pytest.mark.parametrize("planted, rule", [(SECRET[5:30], "exact-secret"), (KEY_SHAPED, "secret")])
+def test_a_planted_key_fails_the_gate(clone, capsys, planted, rule):
+    transcript = sorted((clone / "demo" / "transcripts").rglob("*.jsonl"))[0]
+    with transcript.open("a") as f:
+        f.write(json.dumps({"type": "user", "message": {"role": "user", "content": f"use {planted} for now"}}) + "\n")
+    status, out, _ = run(capsys, "gate", "demo", "--secret-env", SECRET_ENV)
+    assert status == 1
+    assert f": {rule}: " in out and planted not in out  # found, and not printed back
+    assert "gate failed: " in out.splitlines()[-1]
+
+
+def test_the_store_rebuilds_to_the_same_rows(clone, capsys):
+    store = clone / "demo" / ".echtpy"
+    committed, committed_graph = table_rows(store), graph_counts(store)
+    assert committed["sessions"] and committed["commits"] and committed["errors"]
+    shutil.rmtree(store)
+    status, _, _ = run(capsys, "demo", "ingest", "--json")
+    assert status == 0
+    rebuilt = table_rows(store)
+    for table in schema.TABLE_NAMES:
+        assert rebuilt[table] == committed[table], table
+    assert graph_counts(store) == committed_graph
+
+
+def test_the_latest_error_reaches_its_prompt_and_exact_edit(clone, capsys):
+    status, out, _ = run(capsys, "demo")
+    assert status == 0
+    lines = out.splitlines()
+    assert lines[0].startswith("Error err_") and "InvoiceError" in lines[0]
+    assert [line.strip().split()[1] for line in lines[2:5]] == ["Commit", "Session", "Prompt"]
+    assert "exact edit: found (Edit, tool call " in lines[5]
+

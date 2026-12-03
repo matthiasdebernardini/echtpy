@@ -55,9 +55,9 @@ def test_unpacks_once_and_answers_the_latest_error(clone, capsys):
     fx, root = clone
     status, out, err = run(capsys, "demo")
     assert status == 0
-    assert err.splitlines() == [f"echtpy: unpacked the demo's git history into {root.resolve() / 'demo' / 'app'}"]
+    assert err.splitlines() == [f"echtpy: unpacked the demo's git history into {root.resolve() / 'demo-app'}"]
     assert fixture.EXPECTED_WHY_LATEST in out
-    assert git(root / "demo" / "app", "rev-parse", "HEAD") == git(fx.repo, "rev-parse", "HEAD")
+    assert git(root / "demo-app", "rev-parse", "HEAD") == git(fx.repo, "rev-parse", "HEAD")
 
     status, again, err = run(capsys, "demo")
     assert status == 0 and err == "" and again == out
@@ -109,4 +109,4 @@ def test_outside_a_clone(tmp_path, capsys, monkeypatch):
 def test_refuses_global_options(clone, capsys, args):
     _, root = clone
     assert "leave out --repo" in user_error(capsys, *args)
-    assert not (root / "demo" / "app").exists()
+    assert not (root / "demo-app").exists()

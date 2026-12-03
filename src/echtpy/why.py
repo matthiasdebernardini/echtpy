@@ -511,11 +511,12 @@ def error_answer(src: Sources, target: str) -> tuple[dict, float]:
                     "sha": e["sha"], "dirty": e["dirty"], "file": e["file"], "line": e["line"],
                     "function": e["function"], "frames": json.loads(row["frames"])}
     if e["blamed"] is None:
-        # With uncommitted changes, git can know the version that ran and still blame nothing:
-        # the number points at a blank line, past the end or into a file not committed there,
-        # so the failing line was never committed.
+        # Git can know the version that ran and still blame nothing: the number points at a
+        # blank line, past the end or into a file not committed there, so the failing line was
+        # never committed. That happens with uncommitted changes, and on a clean tree when the
+        # file was new and not yet added, which the hook does not count as a change.
         # The sha is checked so a log line can never pass an option to git.
-        if not (e["dirty"] and e["file"] and re.fullmatch(r"[0-9a-f]{4,64}", e["sha"] or "")):
+        if not (e["file"] and re.fullmatch(r"[0-9a-f]{4,64}", e["sha"] or "")):
             return out, 0.0
         b0 = time.perf_counter()
         known = _git(src.project, "cat-file", "-e", f"{e['sha']}^{{commit}}").returncode == 0
@@ -711,7 +712,11 @@ def _render_error(a: dict) -> str:
     if a["line"] and not a["commit"]:
         where = f"line {e['line']} of {e['file']} at {e['sha'][:7]}"
         exists = "does not exist" if a["line"]["text"] is None else None
-        if e["frames"][-1].get("text") is not None:
+        if not e["dirty"]:
+            walk = [f"  the code that ran was not committed yet: {where} " + (exists or "is not the line that ran")
+                    + " (a new file that was never added does not count as an uncommitted change), "
+                    "so no commit is blamed"]
+        elif e["frames"][-1].get("text") is not None:
             # The logged text did not match: uncommitted changes may have moved the line, so
             # it may well have been committed at another number.
             walk = [f"  the failing line cannot be placed at the committed version: {where} "
