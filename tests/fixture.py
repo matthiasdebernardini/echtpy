@@ -105,7 +105,11 @@ EXPECTED_TABLES = {
     "commit_sessions": 3,   # C2, C3, C4
     "session_continues": 1, # S2 -> S1
     "errors": 2,
-    "ask_runs": 0,          # the fixture records no echtpy ask runs
+    "meetings": 0,          # the fixture adds no meeting transcripts or tasks
+    "segments": 0,
+    "tasks": 0,
+    "task_refs": 0,
+    "ask_runs": 0,         # the fixture records no echtpy ask runs
     "ask_traces": 0,
     "ask_api_calls": 0,
     "ask_tool_calls": 0,

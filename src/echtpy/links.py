@@ -15,6 +15,9 @@ CONSTRAINTS = [
     "CREATE CONSTRAINT file_path FOR (n:File) REQUIRE n.path IS UNIQUE",
     "CREATE CONSTRAINT commit_hash FOR (n:Commit) REQUIRE n.hash IS UNIQUE",
     "CREATE CONSTRAINT error_id FOR (n:Error) REQUIRE n.id IS UNIQUE",
+    "CREATE CONSTRAINT meeting_id FOR (n:Meeting) REQUIRE n.id IS UNIQUE",
+    "CREATE CONSTRAINT segment_id FOR (n:Segment) REQUIRE n.id IS UNIQUE",
+    "CREATE CONSTRAINT task_id FOR (n:Task) REQUIRE n.id IS UNIQUE",
 ]
 
 # Each step is (DuckDB query over the Parquet views, Cypher that consumes its rows as $rows).
@@ -38,6 +41,13 @@ STEPS = [
                git_sha AS sha, dirty FROM errors""",
      """UNWIND $rows AS r CREATE (:Error {id: r.id, ms: r.ms, type: r.type, message: r.message,
                                           sha: r.sha, dirty: r.dirty})"""),
+    ("SELECT meeting_id AS id, title, epoch_ms(started_at) AS ms FROM meetings",
+     "UNWIND $rows AS r CREATE (:Meeting {id: r.id, title: r.title, ms: r.ms})"),
+    ("SELECT segment_id AS id, idx, speaker, start_s, text FROM segments",
+     """UNWIND $rows AS r CREATE (:Segment {id: r.id, idx: r.idx, speaker: r.speaker, start_s: r.start_s,
+                                            text: r.text})"""),
+    ("SELECT task_id AS id, title, epoch_ms(created_at) AS ms FROM tasks",
+     "UNWIND $rows AS r CREATE (:Task {id: r.id, title: r.title, ms: r.ms})"),
     ("SELECT session_id AS sid, run_id AS rid FROM agent_runs",
      """UNWIND $rows AS r MATCH (s:Session {id: r.sid}), (u:Run {id: r.rid})
         CREATE (s)-[:HAS_RUN]->(u)"""),
@@ -68,10 +78,22 @@ STEPS = [
     ("SELECT error_id AS id, blame_commit AS hash FROM errors WHERE blame_commit IS NOT NULL",
      """UNWIND $rows AS r MATCH (e:Error {id: r.id}), (c:Commit {hash: r.hash})
         CREATE (e)-[:BLAMES]->(c)"""),
+    ("SELECT meeting_id AS mid, segment_id AS sid FROM segments",
+     """UNWIND $rows AS r MATCH (m:Meeting {id: r.mid}), (s:Segment {id: r.sid})
+        CREATE (m)-[:SAID]->(s)"""),
+    ("SELECT task_id AS tid, segment_id AS sid FROM tasks",
+     """UNWIND $rows AS r MATCH (t:Task {id: r.tid}), (s:Segment {id: r.sid})
+        CREATE (t)-[:FROM]->(s)"""),
+    ("SELECT task_id AS tid, ref AS rid FROM task_refs WHERE kind = 'run'",
+     """UNWIND $rows AS r MATCH (u:Run {id: r.rid}), (t:Task {id: r.tid})
+        CREATE (u)-[:CITES]->(t)"""),
+    ("SELECT task_id AS tid, ref AS hash FROM task_refs WHERE kind = 'commit'",
+     """UNWIND $rows AS r MATCH (c:Commit {hash: r.hash}), (t:Task {id: r.tid})
+        CREATE (c)-[:FOR]->(t)"""),
 ]
 
 TABLES = ["sessions", "agent_runs", "file_touches", "commits", "commit_files",
-          "commit_sessions", "session_continues", "errors"]
+          "commit_sessions", "session_continues", "errors", "meetings", "segments", "tasks", "task_refs"]
 
 
 def relate_cli() -> str | None:

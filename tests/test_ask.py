@@ -14,6 +14,10 @@ import pytest
 import fixture
 from echtpy import ask, cli, project
 
+# A name that starts with ask_: the tables of echtpy's own runs, which the tools must not see.
+# task_id and task_refs hold the same letters and are not hidden.
+HIDDEN = re.compile(r"\bask_")
+
 RUN_FIELDS = {"type", "run_id", "question", "model", "toolset", "max_steps", "started_at"}
 API_FIELDS = {"type", "run_id", "iteration", "attempt", "started_at", "latency_ms", "request_id", "stop_reason",
               "usage", "content", "error"}
@@ -387,7 +391,7 @@ def test_sql_connection_is_rebuilt_after_a_fatal_error(proj, tmp_path, monkeypat
             t.call("sql", {"query": "SELECT 1 AS a"})
         assert t.call("sql", {"query": "SELECT count(*) AS n FROM commits"})[0] == '{"n": 5}'
         # Rebuilt behind the same fences.
-        assert "ask_" not in t.call("sql", {"query": "SHOW TABLES"})[0]
+        assert not HIDDEN.search(t.call("sql", {"query": "SHOW TABLES"})[0])
         with pytest.raises(Exception, match="Cannot access file"):
             t.call("sql", {"query": "SELECT content FROM read_text('.tmp/planted.txt')"})
         with pytest.raises(duckdb.InvalidInputException, match="locked"):
@@ -457,9 +461,9 @@ def test_ask_tables_are_hidden(fx, proj, capsys):
     cli.main([*fx.args(), "ingest", "--json"])
     assert json.loads(capsys.readouterr().out)["tables"]["ask_runs"] == 1
     with ask.Tools(proj, "graph-first") as t:
-        assert "ask_" not in t.call("describe", {})[0]
-        assert "ask_" not in t.call("sql", {"query": "SHOW TABLES"})[0]
-        assert "ask_" not in t.call("sql", {"query": "SELECT table_name FROM duckdb_columns()"})[0]
+        assert not HIDDEN.search(t.call("describe", {})[0])
+        assert not HIDDEN.search(t.call("sql", {"query": "SHOW TABLES"})[0])
+        assert not HIDDEN.search(t.call("sql", {"query": "SELECT table_name FROM duckdb_columns()"})[0])
         with pytest.raises(Exception, match="ask_runs does not exist"):
             t.call("sql", {"query": "SELECT * FROM ask_runs"})
         with pytest.raises(Exception, match="Cannot access file"):

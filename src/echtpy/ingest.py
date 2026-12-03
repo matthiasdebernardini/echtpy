@@ -1,7 +1,7 @@
 """One full rebuild of a project's tables and links from its raw sources."""
 import time
 
-from echtpy import asks, errors, gittables, linker, links, store, transcripts
+from echtpy import asks, errors, gittables, linker, links, meetings, store, transcripts
 from echtpy.project import Project
 
 # Numbers that span many rows are computed here, once everything is loaded, so
@@ -74,6 +74,8 @@ def run(project: Project) -> dict:
         lap("errors")
         asks.load(con, project)
         lap("asks")
+        meetings.load(con, project)
+        lap("meetings")
         linker.link(con, project)
         lap("link")
         con.execute(FINISH)

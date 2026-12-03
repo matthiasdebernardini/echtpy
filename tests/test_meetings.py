@@ -1,0 +1,271 @@
+"""A meeting transcript as a source, tasks made from one of its sentences, and the prompts and
+commits that name a task. Every transcript here is invented."""
+import json
+from datetime import datetime
+from pathlib import Path
+
+import duckdb
+import pytest
+import relate
+
+import fixture
+from cc_records import Transcript, text_block
+from echtpy import cli, schema
+
+S5 = "11111111-0000-4000-8000-000000000005"
+MEETING_ID = "mtg-2026-12-01-kickoff"
+PREFIX = "seg_mtg-2026"
+PLANTED = ["ana.private@client.invalid", "PRIVATE-NOTE-PLANTED-42", "SUMMARY-PLANTED-77",
+           "INDEXED-PLANTED-9", "EXTRA-PLANTED-5", "WORD-PLANTED-3", "123456"]
+MEETING = {
+    "id": MEETING_ID,
+    "datetime": "2026-12-01T15:00:00-06:00",
+    "title": "Kickoff with the shop owner",
+    "speakers": [{"number": 0, "name": "Ana"}, {"number": 1, "name": "Ben"}],  # speaker 2 has no name
+    "attendees": [{"name": "Ana", "email": "ana.private@client.invalid"}],
+    "summary": "SUMMARY-PLANTED-77",
+    "privateNotes": "PRIVATE-NOTE-PLANTED-42",
+    "indexedSpeakerNames": ["INDEXED-PLANTED-9"],
+    "durationMs": 123456,
+    "extraKey": "EXTRA-PLANTED-5",
+    "segments": [
+        {"text": " The export button", "start": 1.0, "end": 2.0, "speaker": 0, "words": [{"w": "WORD-PLANTED-3"}]},
+        {"text": "is broken on Safari.", "start": 2.0, "end": 4.5, "speaker": 0},
+        {"text": "I will look at it.", "start": 65.2, "end": 67.0, "speaker": 1},
+        {"text": "Thanks.", "start": 67.5, "end": 68.0, "speaker": 2},
+        {"text": "Also the totals", "start": 70, "end": 71, "speaker": 0},
+        {"text": "round wrong.", "start": 71, "end": 72.5, "speaker": 0},
+    ],
+}
+TURNS = [
+    {"idx": 1, "speaker": "Ana", "start": 1.0, "end": 4.5, "text": "The export button is broken on Safari."},
+    {"idx": 2, "speaker": "Ben", "start": 65.2, "end": 67.0, "text": "I will look at it."},
+    {"idx": 3, "speaker": "Speaker 2", "start": 67.5, "end": 68.0, "text": "Thanks."},
+    {"idx": 4, "speaker": "Ana", "start": 70.0, "end": 72.5, "text": "Also the totals round wrong."},
+]
+
+
+@pytest.fixture
+def fx(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
+    return fixture.build(tmp_path)
+
+
+def run(fx, capsys, *args) -> tuple[int, str, str]:
+    status = 0
+    try:
+        cli.main([*fx.args(), *args])
+    except SystemExit as e:
+        status = e.code or 0
+    out = capsys.readouterr()
+    return status, out.out, out.err
+
+
+def ok(fx, capsys, *args) -> str:
+    status, out, err = run(fx, capsys, *args)
+    assert status == 0, err
+    return out
+
+
+def user_error(fx, capsys, *args) -> str:
+    status, out, err = run(fx, capsys, *args)
+    assert (status, out) == (2, "")
+    assert len(err.splitlines()) == 1 and err.startswith("echtpy: ")
+    return err
+
+
+def write_meeting(fx, meeting=MEETING, name="meeting.json"):
+    path = fx.root / name
+    path.write_text(json.dumps(meeting))
+    return path
+
+
+def rows(fx, sql: str) -> list[tuple]:
+    con = duckdb.connect()
+    for t in schema.TABLE_NAMES:
+        con.execute(f"CREATE VIEW {t} AS SELECT * FROM '{fx.store / 'tables' / f'{t}.parquet'}'")
+    try:
+        return con.execute(sql).fetchall()
+    finally:
+        con.close()
+
+
+def cypher(fx, query: str) -> list[dict]:
+    g = relate.connect(str(fx.store / "links.rl"), read_only=True)
+    try:
+        return [dict(r) for r in g.execute(query)]
+    finally:
+        g.close()
+
+
+def test_add_keeps_only_the_allowlist_and_joins_turns(fx, capsys):
+    out = ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    stored = fx.log / "meetings" / f"{MEETING_ID}.json"
+    assert out == f"added meeting {MEETING_ID} (Kickoff with the shop owner) with 4 turns to {stored}\n"
+    kept = json.loads(stored.read_text())
+    assert kept == {"id": MEETING_ID, "title": "Kickoff with the shop owner",
+                    "datetime": "2026-12-01T15:00:00-06:00", "turns": TURNS}
+    text = stored.read_text()
+    for value in PLANTED:
+        assert value not in text
+    # Adding it again rewrites the same file.
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    assert stored.read_text() == text and len(list(stored.parent.iterdir())) == 1
+
+
+@pytest.mark.parametrize("change", [
+    "not json", [], {"segments": []},
+    {**MEETING, "id": "../evil"}, {**MEETING, "id": "a b"}, {**MEETING, "id": 7},
+    {**MEETING, "datetime": "yesterday"},
+    {**MEETING, "segments": [{"text": "x", "start": "1", "end": 2, "speaker": 0}]},
+    {**MEETING, "segments": [{"text": "x", "start": 1, "end": 2, "speaker": True}]},
+    {**MEETING, "segments": [{"text": None, "start": 1, "end": 2, "speaker": 0}]},
+    {**MEETING, "speakers": "Ana"},
+])
+def test_a_bad_file_is_a_user_error(fx, capsys, change):
+    path = fx.root / "bad.json"
+    path.write_text(change if isinstance(change, str) else json.dumps(change))
+    user_error(fx, capsys, "meetings", "add", str(path))
+    user_error(fx, capsys, "meetings", "add", str(fx.root / "missing.json"))
+    assert not (fx.log / "meetings").exists()
+
+
+def test_segment_ids_that_would_collide_are_refused(fx, capsys):
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    other = {**MEETING, "id": "mtg-2026-12-08-review"}
+    err = user_error(fx, capsys, "meetings", "add", str(write_meeting(fx, other, "other.json")))
+    assert "mtg-2026-12-01-kickoff" in err
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx, {**MEETING, "id": "mtg2-2026"}, "other.json")))
+
+
+def test_tasks_add_and_its_refusal(fx, capsys):
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    task_id = ok(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_1", "fix the export button").strip()
+    assert task_id.startswith("task_") and len(task_id) == 13 and int(task_id[5:], 16) >= 0
+    (line,) = (fx.log / "tasks.jsonl").read_text().splitlines()
+    got = json.loads(line)
+    assert datetime.fromisoformat(got.pop("ts")).utcoffset().total_seconds() == 0
+    assert got == {"id": task_id, "title": "fix the export button", "segment_id": f"{PREFIX}_1"}
+    user_error(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_5", "no such turn")
+    user_error(fx, capsys, "tasks", "add", "--from", "seg_nothing_1", "no such meeting")
+    assert len((fx.log / "tasks.jsonl").read_text().splitlines()) == 1
+
+
+def build_linked(fx, capsys) -> str:
+    """A meeting, a task from its first turn, a session whose prompts name the task (once as a
+    whole token, once not), and two commits (one naming it in the body, one not as a token)."""
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    task_id = ok(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_1", "fix the export button").strip()
+    s5 = Transcript(S5, cwd=fixture.RECORDED_ROOT, start=datetime(2026, 12, 9, 9, 0, 0))
+    fx.runs["s5_cites"] = s5.prompt(f"work on {task_id}: the export button")
+    s5.assistant([text_block("On it.")])
+    fx.runs["s5_not_token"] = s5.prompt(f"look at {task_id}0 and x{task_id}")
+    s5.assistant([text_block("Done.")])
+    s5.write(fx.transcripts)
+    fx.commits["C6"] = fixture._commit(fx.repo, {"export.py": "x = 1\n"}, f"fix export\n\nFor {task_id}.",
+                                       datetime(2026, 12, 9, 10, 0, 0))
+    fixture._commit(fx.repo, {"export.py": "x = 2\n"}, f"tidy {task_id}_old", datetime(2026, 12, 9, 11, 0, 0))
+    return task_id
+
+
+def test_ingest_links_meeting_task_prompt_and_commit(fx, capsys):
+    task_id = build_linked(fx, capsys)
+    # A malformed meeting file and malformed task lines are skipped with one warning each.
+    (fx.log / "meetings" / "broken.json").write_text(json.dumps(
+        {"id": "broken", "title": "x", "datetime": "2026-12-01T00:00:00Z",
+         "turns": [{"idx": 1, "speaker": "A", "start": "zero", "end": 1, "text": "t"}]}))
+    with (fx.log / "tasks.jsonl").open("a") as f:
+        f.write("not json\n")
+        f.write(json.dumps({"id": "task_zz", "ts": "2026-12-09T00:00:00Z", "title": "t", "segment_id": "s"}) + "\n")
+        f.write(json.dumps({"id": "task_0000aaaa", "ts": 5, "title": "t", "segment_id": "s"}) + "\n")
+    status, out, err = run(fx, capsys, "ingest", "--json")
+    assert status == 0
+    assert err.splitlines() == ["echtpy: skipped meetings/broken.json: not a number: 'zero'",
+                                "echtpy: skipped 3 malformed line(s) in tasks.jsonl"]
+    summary = json.loads(out)
+    assert {t: summary["tables"][t] for t in ("meetings", "segments", "tasks", "task_refs")} == \
+        {"meetings": 1, "segments": 4, "tasks": 1, "task_refs": 2}
+    assert rows(fx, "SELECT * FROM meetings") == [
+        (MEETING_ID, "Kickoff with the shop owner", datetime(2026, 12, 1, 21, 0), 4, f"meetings/{MEETING_ID}.json")]
+    assert rows(fx, "SELECT * FROM segments ORDER BY idx") == [
+        (f"{PREFIX}_{t['idx']}", MEETING_ID, t["idx"], t["speaker"], t["start"], t["end"], t["text"]) for t in TURNS]
+    assert rows(fx, "SELECT task_id, title, segment_id, source_line FROM tasks") == [
+        (task_id, "fix the export button", f"{PREFIX}_1", 1)]
+    assert sorted(rows(fx, "SELECT * FROM task_refs")) == [
+        (task_id, "commit", fx.commits["C6"]), (task_id, "run", fx.runs["s5_cites"])]
+
+    assert summary["nodes"] == {**fixture.EXPECTED_NODES, "Commit": 7, "File": 5, "Run": 8, "Session": 4,
+                                     "Meeting": 1, "Segment": 4, "Task": 1}
+    for rel, n in {"SAID": 4, "FROM": 1, "CITES": 1, "FOR": 1}.items():
+        assert summary["relationships"][rel] == n
+    path = cypher(fx, """
+        MATCH (c:Commit)-[:FOR]->(t:Task)-[:FROM]->(s:Segment)<-[:SAID]-(m:Meeting), (u:Run)-[:CITES]->(t)
+        RETURN c.hash AS commit, t.id AS task, t.title AS title, s.id AS segment, s.idx AS idx,
+               s.speaker AS speaker, s.start_s AS start_s, s.text AS text, m.id AS meeting, m.title AS mtitle,
+               m.ms AS ms, u.id AS run""")
+    assert path == [{"commit": fx.commits["C6"], "task": task_id, "title": "fix the export button",
+                     "segment": f"{PREFIX}_1", "idx": 1, "speaker": "Ana", "start_s": 1.0,
+                     "text": "The export button is broken on Safari.", "meeting": MEETING_ID,
+                     "mtitle": "Kickoff with the shop owner",
+                     "ms": int(datetime.fromisoformat(MEETING["datetime"]).timestamp() * 1000),
+                     "run": fx.runs["s5_cites"]}]
+
+    # A second ingest gives the same rows.
+    before = {t: sorted(map(repr, rows(fx, f"SELECT * FROM {t}"))) for t in schema.TABLE_NAMES}
+    run(fx, capsys, "ingest", "--json")
+    assert {t: sorted(map(repr, rows(fx, f"SELECT * FROM {t}"))) for t in schema.TABLE_NAMES} == before
+
+
+def test_the_listing_commands(fx, capsys):
+    task_id = build_linked(fx, capsys)
+    ok(fx, capsys, "ingest")
+    assert ok(fx, capsys, "meetings") == f"{MEETING_ID}  2026-12-01 21:00     4 turns  Kickoff with the shop owner\n"
+    assert json.loads(ok(fx, capsys, "meetings", "--json")) == {"meetings": [
+        {"id": MEETING_ID, "title": "Kickoff with the shop owner", "started_at": "2026-12-01T21:00:00", "turns": 4}]}
+    show = ok(fx, capsys, "meetings", "show", "mtg-2026")
+    assert show == (f"Meeting {MEETING_ID}  2026-12-01 21:00  Kickoff with the shop owner\n"
+                    f"{PREFIX}_1  [00:01] Ana: The export button is broken on Safari.\n"
+                    f"{PREFIX}_2  [01:05] Ben: I will look at it.\n"
+                    f"{PREFIX}_3  [01:07] Speaker 2: Thanks.\n"
+                    f"{PREFIX}_4  [01:10] Ana: Also the totals round wrong.\n")
+    got = json.loads(ok(fx, capsys, "meetings", "show", MEETING_ID, "--json"))
+    assert got["id"] == MEETING_ID and [t["segment_id"] for t in got["turns"]] == [f"{PREFIX}_{i}" for i in range(1, 5)]
+    assert got["turns"][0] == {"segment_id": f"{PREFIX}_1", "idx": 1, "speaker": "Ana", "start_s": 1.0,
+                               "end_s": 4.5, "text": "The export button is broken on Safari."}
+    user_error(fx, capsys, "meetings", "show", "nope")
+
+    short = fx.commits["C6"][:7]
+    assert ok(fx, capsys, "tasks") == (
+        f"{task_id}  fix the export button\n"
+        f"  from {PREFIX}_1  [00:01] Ana: The export button is broken on Safari.  (Kickoff with the shop owner)\n"
+        f"  prompts: {fx.runs['s5_cites']}\n"
+        f"  commits: {short}\n")
+    (t,) = json.loads(ok(fx, capsys, "tasks", "--json"))["tasks"]
+    assert t["id"] == task_id and t["runs"] == [fx.runs["s5_cites"]]
+    assert t["commits"] == [{"hash": fx.commits["C6"], "short": short}]
+    assert t["sentence"] == {"segment_id": f"{PREFIX}_1", "meeting_id": MEETING_ID,
+                             "meeting_title": "Kickoff with the shop owner", "speaker": "Ana", "start_s": 1.0,
+                             "text": "The export button is broken on Safari."}
+
+
+def test_listings_need_the_store(fx, capsys):
+    for args in (["meetings"], ["meetings", "show", "x"], ["tasks"]):
+        assert "run echtpy ingest first" in user_error(fx, capsys, *args)
+
+
+def test_an_empty_project_says_so(fx, capsys):
+    ok(fx, capsys, "ingest")
+    assert ok(fx, capsys, "meetings") == "no meetings in this project\n"
+    assert ok(fx, capsys, "tasks") == "no tasks in this project\n"
+    assert json.loads(ok(fx, capsys, "tasks", "--json")) == {"tasks": []}
+
+
+def test_the_demo_has_no_meetings_or_tasks(capsys, monkeypatch, tmp_path):
+    monkeypatch.chdir(Path(__file__).resolve().parents[1])
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
+    for args, text in ((["demo", "meetings"], "no meetings in this project\n"),
+                       (["demo", "tasks"], "no tasks in this project\n")):
+        cli.main(args)
+        assert capsys.readouterr().out == text
+    cli.main(["demo", "meetings", "--json"])
+    assert json.loads(capsys.readouterr().out) == {"meetings": []}

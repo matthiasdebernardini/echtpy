@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from echtpy import ask, demo, evaluate, ingest, init, project, why
+from echtpy import ask, demo, evaluate, ingest, init, meetings, project, why
 
 GLOBAL_OPTIONS = ("repo", "store", "log", "transcripts", "recorded_root")
 
@@ -58,6 +58,23 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--secret-env", action="append", metavar="NAME",
                    help="an environment variable whose value must not appear (default: ANTHROPIC_API_KEY)")
     g.add_argument("--words", type=Path, metavar="FILE", help="a file of private words, one per line, that must not appear")
+    # A nested command's --json is SUPPRESSed unless given, so it never resets the outer one.
+    m = sub.add_parser("meetings", help="list the meeting transcripts in the store, or add or show one")
+    m.add_argument("--json", action="store_true", help="print the list as one JSON object")
+    m_sub = m.add_subparsers(dest="meetings_command", metavar="<add|show>")
+    m_add = m_sub.add_parser("add", help="keep a Superwhisper transcript (its --transcript --json output)")
+    m_add.add_argument("file", type=Path, metavar="FILE", help="the transcript as a JSON file")
+    m_show = m_sub.add_parser("show", help="print every turn of one meeting with its segment id")
+    m_show.add_argument("meeting", metavar="ID_OR_PREFIX", help="a meeting id or the start of one")
+    m_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print it as one JSON object")
+    t = sub.add_parser("tasks", help="list tasks with the sentence each came from and the prompts and commits "
+                                     "that name it, or add one")
+    t.add_argument("--json", action="store_true", help="print the list as one JSON object")
+    t_sub = t.add_subparsers(dest="tasks_command", metavar="<add>")
+    t_add = t_sub.add_parser("add", help="make a task from one sentence of a meeting")
+    t_add.add_argument("--from", dest="segment", required=True, metavar="SEGMENT_ID",
+                       help="the segment id, as echtpy meetings show prints it")
+    t_add.add_argument("title", help="the task's title, in quotes")
     return p
 
 
@@ -160,3 +177,21 @@ def run(args: argparse.Namespace) -> None:
     elif args.command == "init":
         for line in init.run(proj):
             print(line)
+    elif args.command == "meetings" and args.meetings_command == "add":
+        meeting, path = meetings.add(proj, args.file)
+        print(f"added meeting {meeting['id']} ({meeting['title'] or 'no title'}) with "
+              f"{len(meeting['turns'])} turns to {path}")
+    elif args.command == "meetings":
+        need_store(proj)
+        if args.meetings_command == "show":
+            got = meetings.show(proj, args.meeting)
+            print(json.dumps(got, ensure_ascii=False) if args.json else meetings.render_show(got))
+        else:
+            got = meetings.listing(proj)
+            print(json.dumps(got, ensure_ascii=False) if args.json else meetings.render_listing(got))
+    elif args.command == "tasks" and args.tasks_command == "add":
+        print(meetings.add_task(proj, args.segment, args.title))
+    elif args.command == "tasks":
+        need_store(proj)
+        got = meetings.tasks(proj)
+        print(json.dumps(got, ensure_ascii=False) if args.json else meetings.render_tasks(got))

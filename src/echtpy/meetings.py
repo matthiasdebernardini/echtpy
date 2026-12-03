@@ -1,0 +1,311 @@
+"""Meeting transcripts and the tasks made from their sentences.
+
+`meetings add` keeps a transcript in <log>/meetings/<id>.json with only an allowlist of its
+fields; `tasks add` appends to <log>/tasks.jsonl. Both are exact, logged acts: nothing here is
+extracted by a model. Ingest reads both into the meetings, segments, tasks and task_refs tables.
+"""
+import json
+import re
+import secrets
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import duckdb
+
+from echtpy import store
+from echtpy.asks import _int, _str
+from echtpy.errors import utc
+from echtpy.project import Project
+
+MEETINGS_DIR = "meetings"
+TASKS_FILE = "tasks.jsonl"
+PLAIN_ID = re.compile(r"[A-Za-z0-9_-]+")
+TASK_ID = re.compile(r"task_[0-9a-f]{8}")
+PREFIX = 8  # characters of the meeting id in a segment id
+BAD = (ValueError, KeyError, TypeError, AttributeError)
+# A task id as a whole token: no letter, digit or underscore just before or after it.
+TOKEN = "'(^|[^A-Za-z0-9_])' || t.task_id || '([^A-Za-z0-9_]|$)'"
+TASK_REFS_SQL = f"""
+INSERT OR REPLACE INTO task_refs
+SELECT t.task_id, 'run', r.run_id FROM tasks t JOIN agent_runs r ON regexp_matches(r.prompt, {TOKEN})
+UNION ALL
+SELECT t.task_id, 'commit', c.hash FROM tasks t JOIN commits c
+  ON regexp_matches(coalesce(c.subject, '') || chr(10) || coalesce(c.body, ''), {TOKEN})
+"""
+
+
+def _num(v) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError(f"not a number: {v!r}")
+    return float(v)
+
+
+def _plain(v) -> str:
+    if not isinstance(v, str) or not PLAIN_ID.fullmatch(v):
+        raise ValueError(f"not a plain id (letters, digits, - and _ only): {v!r}")
+    return v
+
+
+def segment_id(meeting_id: str, idx: int) -> str:
+    return f"seg_{meeting_id[:PREFIX]}_{idx}"
+
+
+def turns(raw: dict) -> list[dict]:
+    """Consecutive segments by the same speaker, joined into turns."""
+    speakers = raw.get("speakers") or []
+    if not isinstance(speakers, list) or not all(isinstance(s, dict) for s in speakers):
+        raise ValueError("speakers is not a list of objects")
+    names = {_int(s["number"]): _str(s.get("name")) for s in speakers}
+    segments = raw["segments"]
+    if not isinstance(segments, list) or not all(isinstance(s, dict) for s in segments):
+        raise ValueError("segments is not a list of objects")
+    out: list[dict] = []
+    last = None
+    for s in segments:
+        number, text = _int(s["speaker"]), _str(s["text"])
+        start, end = _num(s["start"]), _num(s["end"])
+        if number is None or text is None:
+            raise ValueError("a segment needs its speaker and text")
+        if number == last:
+            out[-1]["text"] = f"{out[-1]['text']} {text.strip()}"
+            out[-1]["end"] = end
+            continue
+        out.append({"idx": len(out) + 1, "speaker": names.get(number) or f"Speaker {number}",
+                    "start": start, "end": end, "text": text.strip()})
+        last = number
+    return out
+
+
+def kept(raw) -> dict:
+    """The allowlist of a Superwhisper transcript that is written: id, title, datetime and the
+    turns. Raises ValueError, KeyError or TypeError on anything not in that shape."""
+    if not isinstance(raw, dict):
+        raise ValueError("not an object")
+    when = _str(raw["datetime"])
+    utc(when)  # refuses a time that is not ISO
+    return {"id": _plain(raw["id"]), "title": _str(raw.get("title")), "datetime": when, "turns": turns(raw)}
+
+
+def add(project: Project, path: Path) -> tuple[dict, Path]:
+    """Write the kept part of the transcript at path to <log>/meetings/<id>.json."""
+    try:
+        meeting = kept(json.loads(Path(path).read_text(encoding="utf-8")))
+    except OSError as e:
+        raise SystemExit(f"echtpy: cannot read {path}: {e.strerror}")
+    except BAD as e:
+        raise SystemExit(f"echtpy: {path} is not a Superwhisper meeting transcript: {e}")
+    folder = project.log / MEETINGS_DIR
+    for other in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        if other.stem != meeting["id"] and other.stem[:PREFIX] == meeting["id"][:PREFIX]:
+            raise SystemExit(f"echtpy: meeting {meeting['id']} shares its first {PREFIX} characters with "
+                             f"meeting {other.stem}, so their segment ids would be the same; not added")
+    folder.mkdir(parents=True, exist_ok=True)
+    out = folder / f"{meeting['id']}.json"
+    out.write_text(json.dumps(meeting, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    return meeting, out
+
+
+def read(path: Path) -> dict:
+    """One stored meeting file, checked. Raises on anything malformed."""
+    m = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    if not isinstance(m, dict) or not isinstance(m["turns"], list):
+        raise ValueError("not a stored meeting")
+    for i, t in enumerate(m["turns"], 1):
+        if not isinstance(t, dict) or _int(t["idx"], 32) != i:
+            raise ValueError(f"turn {i} is out of order")
+        _num(t["start"]), _num(t["end"])
+        if _str(t["speaker"]) is None or _str(t["text"]) is None:
+            raise ValueError(f"turn {i} has no speaker or text")
+    return {"id": _plain(m["id"]), "title": _str(m.get("title")), "started_at": utc(_str(m["datetime"])),
+            "turns": m["turns"]}
+
+
+def stored(project: Project, warn: bool = False) -> list[tuple[Path, dict]]:
+    """Every readable meeting file, skipping a malformed one and one whose segment ids would be
+    another's."""
+    folder = project.log / MEETINGS_DIR
+    out, prefixes = [], {}
+    for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            m = read(path)
+        except BAD as e:
+            if warn:
+                print(f"echtpy: skipped {MEETINGS_DIR}/{path.name}: {e}", file=sys.stderr)
+            continue
+        other = prefixes.setdefault(m["id"][:PREFIX], m["id"])
+        if other != m["id"]:
+            if warn:
+                print(f"echtpy: skipped {MEETINGS_DIR}/{path.name}: its segment ids would be meeting "
+                      f"{other}'s", file=sys.stderr)
+            continue
+        out.append((path, m))
+    return out
+
+
+def read_tasks(project: Project) -> tuple[list[dict], int]:
+    """The rows of tasks.jsonl and how many lines were malformed; a repeated id keeps its last line."""
+    path = project.log / TASKS_FILE
+    if not path.is_file():
+        return [], 0
+    rows: dict[str, dict] = {}
+    bad = 0
+    with path.open(encoding="utf-8", errors="replace") as f:
+        for n, text in enumerate(f, 1):
+            if not text.strip():
+                continue
+            try:
+                r = json.loads(text)
+                task_id = _str(r["id"])
+                if not task_id or not TASK_ID.fullmatch(task_id) or not _str(r["segment_id"]):
+                    raise ValueError("a task needs a task id and a segment id")
+                rows[task_id] = {"task_id": task_id, "title": _str(r.get("title")),
+                                 "segment_id": r["segment_id"], "created_at": utc(_str(r["ts"])),
+                                 "source_line": n}
+            except BAD:
+                bad += 1
+    return list(rows.values()), bad
+
+
+def load(con: duckdb.DuckDBPyConnection, project: Project) -> None:
+    """Fill meetings, segments and tasks from the log, then task_refs from the prompts and
+    commits already loaded."""
+    for path, m in stored(project, warn=True):
+        store.upsert(con, "meetings", [{"meeting_id": m["id"], "title": m["title"], "started_at": m["started_at"],
+                                        "turns": len(m["turns"]), "source_file": f"{MEETINGS_DIR}/{path.name}"}])
+        store.upsert(con, "segments", [
+            {"segment_id": segment_id(m["id"], t["idx"]), "meeting_id": m["id"], "idx": t["idx"],
+             "speaker": t["speaker"], "start_s": t["start"], "end_s": t["end"], "text": t["text"]}
+            for t in m["turns"]])
+    rows, bad = read_tasks(project)
+    store.upsert(con, "tasks", rows)
+    if bad:
+        print(f"echtpy: skipped {bad} malformed line(s) in {TASKS_FILE}", file=sys.stderr)
+    con.execute(TASK_REFS_SQL)
+
+
+def add_task(project: Project, seg: str, title: str) -> str:
+    """Append a task made from segment seg to tasks.jsonl and return its id."""
+    if not title.strip():
+        raise SystemExit("echtpy: give the task a title")
+    known = {segment_id(m["id"], t["idx"]) for _, m in stored(project) for t in m["turns"]}
+    if seg not in known:
+        raise SystemExit(f"echtpy: no segment {seg} in any meeting under {project.log / MEETINGS_DIR}; "
+                         "see echtpy meetings show")
+    task_id = f"task_{secrets.token_hex(4)}"
+    line = {"id": task_id, "ts": datetime.now(UTC).isoformat(timespec="seconds"), "title": title,
+            "segment_id": seg}
+    project.log.mkdir(parents=True, exist_ok=True)
+    with (project.log / TASKS_FILE).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    return task_id
+
+
+# Reading the store, for the listing commands.
+
+def _connect(project: Project, tables: list[str]) -> duckdb.DuckDBPyConnection:
+    files = {t: project.tables / f"{t}.parquet" for t in tables}
+    if not all(f.is_file() for f in files.values()):
+        raise SystemExit(f"echtpy: the store at {project.store} has no meeting tables; run echtpy ingest first")
+    con = duckdb.connect()
+    for t, f in files.items():
+        con.execute(f"CREATE VIEW {t} AS SELECT * FROM read_parquet({store.literal(str(f))})")
+    return con
+
+
+def _rows(con, sql: str, params=()) -> list[dict]:
+    cur = con.execute(sql, params)
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def _iso(t: datetime | None) -> str | None:
+    return t.isoformat() if t else None
+
+
+def clock(seconds: float) -> str:
+    s = int(seconds)
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def listing(project: Project) -> dict:
+    con = _connect(project, ["meetings"])
+    try:
+        rows = _rows(con, "SELECT meeting_id AS id, title, started_at, turns FROM meetings ORDER BY started_at, id")
+    finally:
+        con.close()
+    return {"meetings": [r | {"started_at": _iso(r["started_at"])} for r in rows]}
+
+
+def render_listing(got: dict) -> str:
+    if not got["meetings"]:
+        return "no meetings in this project"
+    return "\n".join(f"{m['id']}  {m['started_at'][:16].replace('T', ' ')}  {m['turns']:>4} turns  {m['title'] or ''}"
+                     for m in got["meetings"])
+
+
+def show(project: Project, ref: str) -> dict:
+    con = _connect(project, ["meetings", "segments"])
+    try:
+        found = _rows(con, "SELECT meeting_id AS id, title, started_at FROM meetings "
+                           "WHERE meeting_id = ? OR starts_with(meeting_id, ?) ORDER BY meeting_id", [ref, ref])
+        exact = [m for m in found if m["id"] == ref]
+        found = exact or found
+        if not found:
+            raise SystemExit(f"echtpy: no meeting {ref}; see echtpy meetings")
+        if len(found) > 1:
+            raise SystemExit(f"echtpy: {ref} names {len(found)} meetings: {', '.join(m['id'] for m in found)}")
+        m = found[0]
+        turns_ = _rows(con, "SELECT segment_id, idx, speaker, start_s, end_s, text FROM segments "
+                            "WHERE meeting_id = ? ORDER BY idx", [m["id"]])
+    finally:
+        con.close()
+    return m | {"started_at": _iso(m["started_at"]), "turns": turns_}
+
+
+def render_show(m: dict) -> str:
+    lines = [f"Meeting {m['id']}  {m['started_at'][:16].replace('T', ' ')}  {m['title'] or ''}"]
+    lines += [f"{t['segment_id']}  [{clock(t['start_s'])}] {t['speaker']}: {t['text']}" for t in m["turns"]]
+    return "\n".join(lines)
+
+
+def tasks(project: Project) -> dict:
+    con = _connect(project, ["tasks", "task_refs", "segments", "meetings", "commits"])
+    try:
+        rows = _rows(con, """
+            SELECT t.task_id AS id, t.title, t.created_at, t.segment_id, s.meeting_id, m.title AS meeting_title,
+                   s.speaker, s.start_s, s.text
+            FROM tasks t LEFT JOIN segments s USING (segment_id) LEFT JOIN meetings m USING (meeting_id)
+            ORDER BY t.created_at, t.task_id""")
+        refs = _rows(con, """
+            SELECT r.task_id, r.kind, r.ref, c.short FROM task_refs r
+            LEFT JOIN commits c ON r.kind = 'commit' AND c.hash = r.ref
+            ORDER BY r.task_id, r.kind, c.committed_at, r.ref""")
+    finally:
+        con.close()
+    out = []
+    for r in rows:
+        mine = [x for x in refs if x["task_id"] == r["id"]]
+        sentence = None if r["meeting_id"] is None else {
+            "segment_id": r["segment_id"], "meeting_id": r["meeting_id"], "meeting_title": r["meeting_title"],
+            "speaker": r["speaker"], "start_s": r["start_s"], "text": r["text"]}
+        out.append({"id": r["id"], "title": r["title"], "created_at": _iso(r["created_at"]),
+                    "segment_id": r["segment_id"], "sentence": sentence,
+                    "runs": [x["ref"] for x in mine if x["kind"] == "run"],
+                    "commits": [{"hash": x["ref"], "short": x["short"]} for x in mine if x["kind"] == "commit"]})
+    return {"tasks": out}
+
+
+def render_tasks(got: dict) -> str:
+    if not got["tasks"]:
+        return "no tasks in this project"
+    lines = []
+    for t in got["tasks"]:
+        s = t["sentence"]
+        lines.append(f"{t['id']}  {t['title']}")
+        lines.append(f"  from {t['segment_id']}  " + (
+            f"[{clock(s['start_s'])}] {s['speaker']}: {s['text']}  ({s['meeting_title'] or s['meeting_id']})"
+            if s else "(in no meeting in the store)"))
+        lines.append("  prompts: " + (", ".join(t["runs"]) or "none"))
+        lines.append("  commits: " + (", ".join(c["short"] for c in t["commits"]) or "none"))
+    return "\n".join(lines)

@@ -181,7 +181,7 @@ def test_error_to_prompts(built):
 
 def test_constraints(built, tmp_path):
     out, _ = built
-    assert len(query(out, "SHOW CONSTRAINTS")) == 5
+    assert len(query(out, "SHOW CONSTRAINTS")) == 8
     write_tables(tmp_path / "dup", extra_sessions=[SESSIONS[0]])
     with pytest.raises(relate.Error):
         links.build(tmp_path / "dup", tmp_path / "dup.rl")
@@ -197,4 +197,4 @@ def test_empty_tables(tmp_path):
     nodes, rels, _ = links.build(tables, tmp_path / "links.rl")
     assert (nodes, rels) == ({}, {})
     assert query(tmp_path / "links.rl", "MATCH (n) RETURN count(n) AS c") == [{"c": 0}]
-    assert len(query(tmp_path / "links.rl", "SHOW CONSTRAINTS")) == 5
+    assert len(query(tmp_path / "links.rl", "SHOW CONSTRAINTS")) == 8

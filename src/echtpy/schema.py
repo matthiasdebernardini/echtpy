@@ -125,6 +125,33 @@ TABLES: dict[str, dict] = {
         ],
         "key": ("error_id",),
     },
+    # Meeting transcripts from <log>/meetings/*.json: one segment is one turn of one speaker.
+    "meetings": {
+        "columns": [
+            ("meeting_id", "VARCHAR"), ("title", "VARCHAR"), ("started_at", "TIMESTAMP"),
+            ("turns", "INTEGER"), ("source_file", "VARCHAR"),
+        ],
+        "key": ("meeting_id",),
+    },
+    "segments": {
+        "columns": [
+            ("segment_id", "VARCHAR"), ("meeting_id", "VARCHAR"), ("idx", "INTEGER"), ("speaker", "VARCHAR"),
+            ("start_s", "DOUBLE"), ("end_s", "DOUBLE"), ("text", "VARCHAR"),
+        ],
+        "key": ("segment_id",),
+    },
+    # Tasks from <log>/tasks.jsonl, each made from one segment, and the prompts and commits naming them.
+    "tasks": {
+        "columns": [
+            ("task_id", "VARCHAR"), ("title", "VARCHAR"), ("segment_id", "VARCHAR"),
+            ("created_at", "TIMESTAMP"), ("source_line", "INTEGER"),
+        ],
+        "key": ("task_id",),
+    },
+    "task_refs": {
+        "columns": [("task_id", "VARCHAR"), ("kind", "VARCHAR"), ("ref", "VARCHAR")],
+        "key": ("task_id", "kind", "ref"),
+    },
     # echtpy ask's own runs, from <log>/asks/*.jsonl: the trace tables' shape with only the
     # columns the loop fills. Kept apart from agent_runs so the loop never reads its own answers.
     "ask_runs": {
