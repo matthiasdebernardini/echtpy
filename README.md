@@ -202,7 +202,7 @@ Your project's store holds your real Claude Code history. `echtpy init` git-igno
 
 ## `ask` and `eval`: what the graph adds, measured
 
-`echtpy ask "<question>"` is a small model loop on Claude Opus 5.5. It has four tools: `describe` (what can be queried), `sql` (one read-only DuckDB `SELECT` over the tables), `cypher` (one read-only query over the graph) and `submit_answer`. A result holds at most 50 rows and 4,000 characters, and a run at most 8 steps. Every step is appended to a raw record, `.echtpy-log/asks/<run>.jsonl`, as it happens, and ingest folds those records into four tables: `ask_runs`, `ask_traces`, `ask_api_calls`, `ask_tool_calls`. The loop's tools cannot see those tables, so one run can never read another run's answer.
+`echtpy ask "<question>"` is a small model loop on Claude Opus 5.5. It has four tools: `describe` (what can be queried), `sql` (one read-only DuckDB `SELECT` over the tables), `cypher` (one read-only query over the graph) and `submit_answer`. A result holds at most 50 rows and 4,000 characters, and a run at most 8 steps. Each query tool runs its engine in a process of its own, which `ask` stops after 10 seconds or when it holds too much memory: over 1 GB for Cypher, over 1.5 GB for SQL. Every step is appended to a raw record, `.echtpy-log/asks/<run>.jsonl`, as it happens, and ingest folds those records into four tables: `ask_runs`, `ask_traces`, `ask_api_calls`, `ask_tool_calls`. The loop's tools cannot see those tables, so one run can never read another run's answer.
 
 `echtpy eval` asks the same questions with two toolsets and compares them:
 
@@ -330,7 +330,7 @@ Said plainly, because they decide whether this is useful to you.
 - **Python apps only** for the error hook. `why` for lines, commits and text works for any language.
 - **Claude Code only.** The transcript format is Claude Code's, and it is not a documented, stable format. Tested with Claude Code 2.1.334.
 - **The gate is a net, not a proof.** It does not find a secret that is split across lines, encoded or compressed inside a file it reads as text. It matches key shapes at the start of a word.
-- **`ask` is a small loop, not a product.** Eight steps at most, 50 rows and 4,000 characters per result.
+- **`ask` is a small loop, not a product.** Eight steps at most, 50 rows and 4,000 characters per result. The memory of a query's process is read ten times a second, so a query that grows fast passes its cap by a few hundred MB before it is stopped.
 - **One demo, one small app.** The evaluation's numbers come from 4 sessions and 6 commits. They show how the tools behave, not how they scale.
 - **Cost columns are estimates** from list prices on 2026-12-02.
 

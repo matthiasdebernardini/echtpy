@@ -29,8 +29,13 @@ MAX_ROWS = 50
 MAX_CHARS = 4_000
 TIMEOUT_S = 10
 MEMORY_LIMIT = "1GB"
+# The resident memory a query tool's process may hold. DuckDB's own limit stops what it counts
+# with its own error and keeps the process; the sql process is about 1,040 MB then, so its cap
+# sits above that and catches what DuckDB does not count, such as the result's Python values.
 GRAPH_MEMORY = 2**30
-MEMORY_EXIT = 3
+SQL_MEMORY = 3 * 2**29
+POLL_S = 0.1
+WORKER = ["-I", "-m", "echtpy.worker"]
 ATTEMPTS = 3
 BACKOFF_S = 1.0
 RETRY_STATUS = {408, 409, 429}
@@ -124,68 +129,98 @@ def connect(project: Project, tables: list[str]) -> duckdb.DuckDBPyConnection:
     return con
 
 
-def select(con: duckdb.DuckDBPyConnection, query: str, limit: int | None = None) -> tuple[list[str], list[tuple]]:
-    """Run query, which must be exactly one SELECT, within TIMEOUT_S: (columns, rows)."""
+def select(con: duckdb.DuckDBPyConnection, query: str, limit: int | None = None,
+           timeout: float | None = None) -> tuple[list[str], list[tuple]]:
+    """Run query, which must be exactly one SELECT, within timeout (TIMEOUT_S): (columns, rows)."""
+    timeout = TIMEOUT_S if timeout is None else timeout
     statements = duckdb.extract_statements(query)
     if len(statements) != 1:
         raise Refused(f"give exactly one statement, not {len(statements)}")
     if statements[0].type != duckdb.StatementType.SELECT:
         raise Refused(f"only a SELECT may run, and this is {statements[0].type.name}")
-    timer = threading.Timer(TIMEOUT_S, con.interrupt)
+    timer = threading.Timer(timeout, con.interrupt)
     timer.start()
     try:
         cur = con.execute(query)
         cols = [d[0] for d in cur.description]
         return cols, cur.fetchall() if limit is None else cur.fetchmany(limit)
     except duckdb.InterruptException:
-        raise TimeoutError(f"the query was stopped after {TIMEOUT_S} s; narrow it") from None
+        raise TimeoutError(f"the query was stopped after {timeout} s; narrow it") from None
     finally:
         timer.cancel()
 
 
-class Graph:
-    """links.rl through echtpy.graphworker, started at the first query and again after one was
-    stopped."""
+def _rss(pid: int) -> int:
+    """The memory process pid holds now, in bytes; 0 once it has ended."""
+    if sys.platform == "linux":
+        # Not getrusage: on Linux a child's peak there starts at the peak of its parent, so a
+        # parent that once held a lot would end every query at once.
+        try:
+            with open(f"/proc/{pid}/statm") as f:
+                return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+        except OSError:
+            return 0
+    out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return int(out) * 1024 if out.strip() else 0
 
-    def __init__(self, links: str):
-        self.links = links
+
+class Worker:
+    """One query tool's engine in its own process, echtpy.worker: kind "sql" over a project's
+    tables or "cypher" over links.rl. Started at the first query and again after one was
+    stopped. While it waits for a reply the parent watches the process and kills it when it is
+    late or holds more than memory bytes, since neither engine can be trusted to stop itself."""
+
+    def __init__(self, kind: str, target, memory: int):
+        self.kind, self.target, self.memory = kind, target, memory
         self.proc = None
 
     def query(self, query: str, limit: int | None = None) -> list[dict]:
         if self.proc is None:
-            self.proc = subprocess.Popen(
-                [sys.executable, "-I", "-m", "echtpy.graphworker", self.links, str(TIMEOUT_S), str(GRAPH_MEMORY)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.proc = subprocess.Popen([sys.executable, *WORKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            pickle.dump((self.kind, self.target, TIMEOUT_S), self.proc.stdin)
         try:
             pickle.dump((query, limit), self.proc.stdin)
             self.proc.stdin.flush()
         except BrokenPipeError:
             pass  # it has ended; the read below finds out why
         # A second past the engine's own timeout, which answers in time whenever it can.
-        if io_select.select([self.proc.stdout], [], [], TIMEOUT_S + 1)[0]:
-            try:
-                kind, value = pickle.load(self.proc.stdout)
-            except (EOFError, pickle.UnpicklingError):
-                kind, value = "died", None
-        else:
-            kind, value = "late", None
+        deadline = time.monotonic() + TIMEOUT_S + 1
+        kind = value = None
+        while kind is None:
+            left = deadline - time.monotonic()
+            if io_select.select([self.proc.stdout], [], [], max(0, min(POLL_S, left)))[0]:
+                try:
+                    kind, value = pickle.load(self.proc.stdout)
+                except (EOFError, pickle.UnpicklingError):
+                    kind = "died"
+            elif left <= 0:
+                kind = "late"
+            elif _rss(self.proc.pid) > self.memory:
+                kind = "memory"
         if kind == "ok":
             return value
         if kind == "error":
             raise value
+        if kind in ("late", "memory"):
+            self.proc.kill()
         code = self.close()
-        if code == MEMORY_EXIT:
-            raise MemoryError(f"the query used more than {GRAPH_MEMORY // 2**20:,} MB and was stopped; narrow it")
+        if kind == "fatal":
+            raise value
+        if kind == "memory":
+            raise MemoryError(f"the query used more than {self.memory // 2**20:,} MB and was stopped; narrow it")
         if kind == "late":
             raise TimeoutError(f"the query was stopped after {TIMEOUT_S} s; narrow it")
-        raise RuntimeError(f"the graph process ended with code {code}")
+        raise RuntimeError(f"the {self.kind} process ended with code {code}")
 
     def close(self) -> int | None:
         """Stop the worker: its exit code."""
         if self.proc is None:
             return None
         proc, self.proc = self.proc, None
-        proc.stdin.close()
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
         try:
             proc.wait(0.5)
         except subprocess.TimeoutExpired:
@@ -203,9 +238,9 @@ class Tools:
         if toolset not in TOOLSETS:
             raise ValueError(f"no toolset {toolset!r}; choose one of {', '.join(TOOLSETS)}")
         self.names = TOOLSETS[toolset]
-        self.project = project
-        self.con = connect(project, VISIBLE_TABLES)
-        self.g = Graph(str(project.links)) if "cypher" in self.names else None
+        self.con = connect(project, VISIBLE_TABLES)  # describe's fixed query alone
+        self.db = Worker("sql", project, SQL_MEMORY)
+        self.g = Worker("cypher", str(project.links), GRAPH_MEMORY) if "cypher" in self.names else None
 
     def __enter__(self):
         return self
@@ -215,6 +250,7 @@ class Tools:
 
     def close(self) -> None:
         self.con.close()
+        self.db.close()
         if self.g is not None:
             self.g.close()
 
@@ -262,14 +298,7 @@ class Tools:
         return text, len(lines), False
 
     def sql(self, query: str) -> tuple[str, int, bool]:
-        try:
-            cols, rows = select(self.con, query, MAX_ROWS + 1)
-        except (duckdb.FatalException, duckdb.InternalException):
-            # Either can leave the database invalidated, failing every later call of the run.
-            self.con.close()
-            self.con = connect(self.project, VISIBLE_TABLES)
-            raise
-        return _result([dict(zip(cols, r)) for r in rows])
+        return _result(self.db.query(query, MAX_ROWS + 1))
 
     def cypher(self, query: str) -> tuple[str, int, bool]:
         try:

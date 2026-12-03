@@ -3,7 +3,9 @@ is used or needed."""
 import copy
 import dataclasses
 import json
+import os
 import re
+import threading
 import time
 
 import anthropic
@@ -363,20 +365,18 @@ def test_sql_memory_is_capped(proj):
         assert t.call("sql", {"query": "SELECT count(*) AS n FROM commits"})[0] == '{"n": 5}'
 
 
-class Invalidated:
-    """A connection after a fatal error: every query fails."""
-
-    def __init__(self, error):
-        self.error = error
-
-    def execute(self, query):
-        raise self.error
-
-    def interrupt(self):
-        pass
-
-    def close(self):
-        pass
+# The sql process, except that SELECT 1 AS a fails with the given error.
+FAILING_WORKER = """
+import duckdb
+from echtpy import ask, worker
+select = ask.select
+def failing(con, query, *args):
+    if query == "SELECT 1 AS a":
+        raise duckdb.{0}({1!r})
+    return select(con, query, *args)
+ask.select = failing
+worker.main()
+"""
 
 
 @pytest.mark.parametrize("error", [duckdb.InternalException("INTERNAL Error: Cannot create a string"),
@@ -385,17 +385,36 @@ def test_sql_connection_is_rebuilt_after_a_fatal_error(proj, tmp_path, monkeypat
     monkeypatch.chdir(tmp_path)
     (tmp_path / ".tmp").mkdir()
     (tmp_path / ".tmp" / "planted.txt").write_text("planted")
+    monkeypatch.setattr(ask, "WORKER", ["-I", "-c", FAILING_WORKER.format(type(error).__name__, str(error))])
     with ask.Tools(proj, "log-only") as t:
-        t.con = Invalidated(error)
-        with pytest.raises(type(error)):
+        assert t.call("sql", {"query": "SELECT 2 AS a"})[0] == '{"a": 2}'
+        pid = t.db.proc.pid
+        with pytest.raises(type(error), match=re.escape(str(error))):
             t.call("sql", {"query": "SELECT 1 AS a"})
+        assert t.db.proc is None  # the process with the invalidated database has ended
         assert t.call("sql", {"query": "SELECT count(*) AS n FROM commits"})[0] == '{"n": 5}'
+        assert t.db.proc.pid != pid
         # Rebuilt behind the same fences.
         assert not HIDDEN.search(t.call("sql", {"query": "SHOW TABLES"})[0])
         with pytest.raises(Exception, match="Cannot access file"):
             t.call("sql", {"query": "SELECT content FROM read_text('.tmp/planted.txt')"})
-        with pytest.raises(duckdb.InvalidInputException, match="locked"):
-            t.con.execute("SET enable_external_access = true")
+        assert t.call("sql", {"query": "SELECT current_setting('lock_configuration') AS l"})[0] == '{"l": true}'
+
+
+def test_sql_errors_are_duckdbs_own(proj):
+    # The class and the text a query's error has in DuckDB itself; a recorded BinderException is
+    # replayed and compared.
+    plain = ask.connect(proj, ask.VISIBLE_TABLES)
+    with ask.Tools(proj, "log-only") as t:
+        for q in ["SELECT no_such_column FROM commits", "SELEC 1", "SELECT error('boom') AS e",
+                  "SELECT CAST('x' AS INTEGER) AS i", "SELECT * FROM read_text('/etc/hosts')",
+                  "SELECT * FROM ask_runs"]:
+            with pytest.raises(duckdb.Error) as expected:
+                plain.execute(q).fetchall()
+            with pytest.raises(duckdb.Error) as got:
+                t.call("sql", {"query": q})
+            assert (type(got.value), str(got.value)) == (type(expected.value), str(expected.value))
+    plain.close()
 
 
 def test_sql_timeout(proj, monkeypatch):
@@ -404,6 +423,48 @@ def test_sql_timeout(proj, monkeypatch):
         with pytest.raises(TimeoutError, match="stopped after 0.5 s"):
             t.call("sql", {"query": "SELECT sum(range) FROM range(1000000000000000)"})
         assert t.call("sql", {"query": "SELECT 1 AS a"}) == ('{"a": 1}', 1, False)
+
+
+def test_sql_late_worker_is_killed(proj, monkeypatch):
+    # The worker starts with an engine timeout of 60 s, standing for a query DuckDB cannot
+    # interrupt: the parent's own clock still ends the call.
+    monkeypatch.setattr(ask, "TIMEOUT_S", 60)
+    with ask.Tools(proj, "log-only") as t:
+        t.call("sql", {"query": "SELECT 1 AS a"})
+        monkeypatch.setattr(ask, "TIMEOUT_S", 1)
+        t0 = time.perf_counter()
+        with pytest.raises(TimeoutError, match=re.escape("the query was stopped after 1 s; narrow it")):
+            t.call("sql", {"query": "SELECT sum(a.range * b.range) AS s FROM range(1000000) a, range(1000000) b"})
+        assert time.perf_counter() - t0 < 3
+        assert t.db.proc is None
+        assert t.call("sql", {"query": "SELECT 2 AS a"}) == ('{"a": 2}', 1, False)
+
+
+def test_sql_memory_cap(proj, monkeypatch):
+    # DuckDB turns the result into Python values in one call that holds the GIL and that its
+    # own memory limit does not count: in the asking process that took 5.7 GB.
+    monkeypatch.setattr(ask, "SQL_MEMORY", 300 * 2**20)
+    with ask.Tools(proj, "log-only") as t:
+        t.call("sql", {"query": "SELECT 1 AS a"})
+        start, peak, done = ask._rss(os.getpid()), [], threading.Event()
+
+        def sample():
+            while not done.wait(0.05):
+                peak.append(ask._rss(os.getpid()))
+
+        sampler = threading.Thread(target=sample)
+        sampler.start()
+        t0 = time.perf_counter()
+        try:
+            with pytest.raises(MemoryError, match=re.escape("the query used more than 300 MB and was stopped; narrow it")):
+                t.call("sql", {"query": "SELECT list(range(0, 40000000)) AS x"})
+        finally:
+            done.set()
+            sampler.join()
+        assert time.perf_counter() - t0 < 5
+        assert max(peak) - start < 200 * 2**20
+        assert t.db.proc is None
+        assert t.call("sql", {"query": "SELECT count(*) AS n FROM commits"})[0] == '{"n": 5}'
 
 
 def test_cypher_timeout(proj, monkeypatch):
@@ -451,9 +512,11 @@ def test_the_memory_cap_counts_the_query_process_alone(proj, monkeypatch):
     # On Linux, getrusage starts a new process's peak at its parent's peak: a parent that holds
     # more than the cap must not end a small query.
     monkeypatch.setattr(ask, "GRAPH_MEMORY", 200 * 2**20)
+    monkeypatch.setattr(ask, "SQL_MEMORY", 200 * 2**20)
     held = b"x" * (300 * 2**20)
     with ask.Tools(proj, "graph-first") as t:
         assert t.call("cypher", {"query": "RETURN 1 AS a"}) == ('{"a": 1}', 1, False)
+        assert t.call("sql", {"query": "SELECT 1 AS a"}) == ('{"a": 1}', 1, False)
     assert len(held) == 300 * 2**20
 
 
