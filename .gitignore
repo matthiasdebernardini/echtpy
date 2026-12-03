@@ -15,3 +15,6 @@ fnox.local.toml
 # echtpy's own store and log for this repo hold real private history. Anchored, so demo/.echtpy/ is kept.
 /.echtpy/
 /.echtpy-log/
+
+# The demo's history unpacked from demo/app.bundle by echtpy demo.
+/demo/app/

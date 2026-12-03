@@ -2,8 +2,11 @@
 import argparse
 import json
 import sys
+from pathlib import Path
 
-from echtpy import ingest, init, project, why
+from echtpy import demo, ingest, init, project, why
+
+GLOBAL_OPTIONS = ("repo", "store", "log", "transcripts", "recorded_root")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -26,6 +29,18 @@ def parser() -> argparse.ArgumentParser:
     w.add_argument("--sql", action="store_true", help="answer from the Parquet tables alone, without the links file")
     w.add_argument("--show-query", action="store_true", help="print the queries and parameters behind the answer")
     sub.add_parser("init", help="tell the project's CLAUDE.md where the memory is, and git-ignore it")
+    # No option prefix that anyone types, so REMAINDER also takes options that come first
+    # ("demo --log x ingest"), and the inner parse can refuse them.
+    d = sub.add_parser("demo", prefix_chars="+", add_help=False,
+                       help="run an echtpy command against the committed demo (default: why error)")
+    d.add_argument("rest", nargs=argparse.REMAINDER, metavar="COMMAND ...", help="the echtpy command to run")
+    g = sub.add_parser("gate", help="fail when files hold secrets or private data")
+    g.add_argument("paths", nargs="+", type=Path, metavar="PATH", help="files or directories to scan")
+    g.add_argument("--allow-email", action="append", default=[], metavar="PATTERN",
+                   help="an email address pattern that may appear")
+    g.add_argument("--secret-env", action="append", metavar="NAME",
+                   help="an environment variable whose value must not appear (default: ANTHROPIC_API_KEY)")
+    g.add_argument("--words", type=Path, metavar="FILE", help="a file of private words, one per line, that must not appear")
     return p
 
 
@@ -51,8 +66,27 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def run(args: argparse.Namespace) -> None:
-    proj = project.resolve(repo=args.repo, store=args.store, log=args.log,
-                           transcripts=args.transcripts, recorded_root=args.recorded_root)
+    if args.command == "gate":
+        # Imported here so the rest of the command line works without the gate's module.
+        from echtpy import gate
+        secret_envs = args.secret_env or ["ANTHROPIC_API_KEY"]
+        gate.require_secrets(secret_envs)
+        try:
+            report = gate.scan(args.paths, args.allow_email, secret_envs, args.words)
+        except FileNotFoundError as e:
+            raise SystemExit(f"echtpy gate: no such file or directory: {e.filename}")
+        print(gate.render(report))
+        raise SystemExit(1 if report.findings else 0)
+    if args.command == "demo":
+        outer = args
+        args = parser().parse_args(outer.rest or ["why", "error"])
+        if args.command == "demo" or any(getattr(a, o) for a in (outer, args) for o in GLOBAL_OPTIONS):
+            raise SystemExit("echtpy: demo sets every path itself; leave out --repo, --store, --log, "
+                             "--transcripts and --recorded-root")
+        proj = demo.project(Path.cwd())
+    else:
+        proj = project.resolve(repo=args.repo, store=args.store, log=args.log,
+                               transcripts=args.transcripts, recorded_root=args.recorded_root)
     if args.command == "ingest":
         summary = ingest.run(proj)
         if args.json:
