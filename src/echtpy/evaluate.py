@@ -87,15 +87,21 @@ def grade(answer: str | None, truth: list[str], wrong: list[str]) -> bool:
     return all(appears(v, text) for v in truth) and not any(appears(v, text) for v in wrong)
 
 
+def _rows(text: str) -> list[str]:
+    # Compared in any order: a query with no ORDER BY may give its rows in another order each
+    # time it runs, and that is the same result.
+    return sorted(text.splitlines())
+
+
 def _replay(tools: ask.Tools, calls: list[tuple]) -> int:
-    """How many of the recorded calls give the recorded text again."""
+    """How many of the recorded calls give the recorded rows again."""
     same = 0
     for name, tool_input, output in calls:
         try:
             text = tools.call(name, json.loads(tool_input))[0]
         except Exception as e:
             text = f"{type(e).__name__}: {e}"  # as ask.run sends a failed call to the model
-        same += text == output.removesuffix("\n\n" + ask.LAST_STEP)
+        same += _rows(text) == _rows(output.removesuffix("\n\n" + ask.LAST_STEP))
     return same
 
 
@@ -202,7 +208,7 @@ def render(rep: dict) -> str:
         lines.append(f"{k}: " + ", ".join(f"{t} {s['correct']} of {s['recorded']}" for t, s in ts.items()))
     lines.append("")
     lines.append(f"replayed {rep['replay']['queries']} recorded queries against the store: "
-                 f"{rep['replay']['same']} gave the same result")
+                 f"{rep['replay']['same']} gave the same rows")
     return "\n".join(lines)
 
 

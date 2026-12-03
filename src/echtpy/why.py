@@ -302,14 +302,14 @@ def _tracked(project: Project, raw: str) -> tuple[str | None, str | None]:
     """
     repo = os.path.realpath(project.repo)
     found = None
+    outside = False
     gone = None
     # The current directory first: a path copied from an editor or a shell in a subdirectory.
     for base in (os.getcwd(), repo):
         full = os.path.normpath(os.path.join(base, raw))
         rel = os.path.relpath(os.path.realpath(os.path.dirname(full)), repo)
         if rel == ".." or rel.startswith(".." + os.sep):
-            if os.path.isfile(full):
-                found = "untracked"
+            outside = outside or os.path.isfile(full)
             continue
         rel = os.path.normpath(Path(rel, os.path.basename(full))).replace(os.sep, "/")
         if os.path.isfile(full):
@@ -323,7 +323,10 @@ def _tracked(project: Project, raw: str) -> tuple[str | None, str | None]:
                 gone = rel
     if found:
         return None, found
-    return (gone, "gone") if gone else (None, None)
+    if gone:
+        return gone, "gone"
+    # Last: a file of that name outside the repo says nothing against the repo's own history.
+    return (None, "untracked") if outside else (None, None)
 
 
 def _commit_matches(project: Project, prefix: str) -> list[str]:

@@ -85,7 +85,7 @@ Every node carries the key of its table row, so any answer can be traced back to
 |---|---|
 | `echtpy ingest` | Builds tables and links for the current project. One process, safe to re-run |
 | `echtpy why <file:line \| commit \| error \| "text">` | Prints the path with ids. No model |
-| `echtpy ask "<question>"` | A loop of about 150 lines on `claude-haiku-5-5` with read-only tools |
+| `echtpy ask "<question>"` | A loop of about 400 lines on `claude-opus-5-5` with read-only tools. The first plan said 150 lines on `claude-haiku-5-5`: the fences, the timeouts and the raw record took the lines, and the model was changed so the answers are the ones a user would get |
 | `echtpy eval` | Runs a question set with two toolsets and prints the comparison. Replays recorded runs with no key |
 | `echtpy init` | Adds about ten lines to the project's `CLAUDE.md` so the agent knows where the memory is |
 
@@ -197,7 +197,7 @@ Hours the spikes estimated to reach submission quality: tables 10 to 14, links 1
 - Put the "last step: submit your answer" note inside the final tool result, not after it.
 - Turn off the SDK's own retries so every attempt gets a trace row.
 - Add a statement timeout for DuckDB.
-- Expected cost of a 15-question, two-toolset run on Haiku 5.5 at documented prices: $0.05 to $0.25. Not yet measured live.
+- Expected cost of a 15-question, two-toolset run on Haiku 5.5 at documented prices: $0.05 to $0.25. Measured live on 2026-12-03, on Opus 5.5 instead, with 16 questions and two toolsets: $0.97 for 32 runs and 124 requests.
 
 ## Decide on day one
 

@@ -157,7 +157,7 @@ def test_nothing_recorded(fx, capsys):
     assert sum("graph-first: not recorded  |  log-only: not recorded" in line for line in lines) == len(QUESTIONS)
     assert f"graph-first: 0 of 0 correct ({len(QUESTIONS)} not recorded); mean - steps, - tool calls, - s; " \
            "tokens 0 in, 0 out; $-; queries: 0 cypher, 0 sql" in lines
-    assert lines[-1] == "replayed 0 recorded queries against the store: 0 gave the same result"
+    assert lines[-1] == "replayed 0 recorded queries against the store: 0 gave the same rows"
 
 
 def test_latest_run_wins_and_other_runs_are_ignored(fx, capsys, tmp_path):
@@ -244,6 +244,20 @@ def test_replay_sees_a_changed_store(fx, proj, capsys, tmp_path):
     assert eval_json(capsys, fx, path)["replay"] == {"queries": 2, "same": 1}
 
 
+def test_replay_ignores_row_order(fx, proj, capsys, tmp_path):
+    """Without ORDER BY the same query may list its rows in another order on another day."""
+    query = "SELECT short FROM commits"
+    with ask.Tools(proj, "log-only") as tools:
+        lines = tools.call("sql", {"query": query})[0].splitlines()
+    assert len(lines) > 2
+    record(fx, "q01", "log-only", "2026-12-10T10:00:00Z", "x", calls=[("sql", query, "\n".join(reversed(lines)))])
+    record(fx, "q05", "log-only", "2026-12-10T10:00:00Z", "x",
+           calls=[("sql", query, "\n".join([*lines[:-1], '{"short": "0000000"}']))])
+    ingest(fx, capsys)
+    rep = eval_json(capsys, fx, questions_file(tmp_path, "q01", "q05"))
+    assert (run_of(rep, "q01", "log-only")["replay_same"], run_of(rep, "q05", "log-only")["replay_same"]) == (1, 0)
+
+
 # ---- the printed table ----------------------------------------------------------------------
 
 EXPECTED_TEXT = """\
@@ -256,7 +270,7 @@ log-only: 0 of 1 correct (1 not recorded); mean 1.0 steps, 1.0 tool calls, 1.5 s
 one hop: graph-first 1 of 1, log-only 0 of 1
 count: graph-first 1 of 1, log-only 0 of 0
 
-replayed 2 recorded queries against the store: 2 gave the same result"""
+replayed 2 recorded queries against the store: 2 gave the same rows"""
 
 
 def test_printed_table_and_json_agree(fx, capsys, tmp_path):

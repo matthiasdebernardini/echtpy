@@ -352,6 +352,18 @@ def test_negative_line_and_a_file_gone_from_the_tree(fx, capsys):
     assert "not in the working tree" in user_error(fx, capsys, "gone.py:1")
     (fx.repo / "README.md").unlink()  # tracked, deleted but not committed
     assert "not in the working tree" in user_error(fx, capsys, "README.md:1")
+
+
+def test_a_file_outside_the_repo_does_not_hide_one_the_repo_knows(fx, capsys, tmp_path, monkeypatch):
+    """Run from another directory that has its own README.md: the repo's deleted one still counts."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "README.md").write_text("another project\n")
+    (elsewhere / "only_here.py").write_text("x = 1\n")
+    monkeypatch.chdir(elsewhere)
+    (fx.repo / "README.md").unlink()
+    assert "not in the working tree" in user_error(fx, capsys, "README.md:1")
+    assert "not a file tracked by git" in user_error(fx, capsys, "only_here.py:1")
     assert answer(fx, capsys, "never.py:1")["kind"] == "text"
 
 

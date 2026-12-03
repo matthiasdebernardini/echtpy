@@ -98,3 +98,13 @@ def test_the_latest_error_reaches_its_prompt_and_exact_edit(clone, capsys):
     assert [line.strip().split()[1] for line in lines[2:5]] == ["Commit", "Session", "Prompt"]
     assert "exact edit: found (Edit, tool call " in lines[5]
 
+def test_the_recorded_evaluation_replays_with_no_key(clone, capsys):
+    questions = json.loads((clone / "demo" / "questions.json").read_text())
+    status, out, _ = run(capsys, "demo", "eval", "--json")
+    assert status == 0
+    rep = json.loads(out)
+    # Every question has a recorded run on both toolsets, and every recorded query still gives
+    # the result the model saw.
+    assert [r["recorded"] for r in rep["runs"]] == [True] * (len(questions) * len(ask.TOOLSETS))
+    assert rep["replay"]["queries"] > 0 and rep["replay"]["same"] == rep["replay"]["queries"]
+    assert {s["missing"] for s in rep["by_toolset"].values()} == {0}
