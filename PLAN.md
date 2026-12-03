@@ -85,7 +85,7 @@ Every node carries the key of its table row, so any answer can be traced back to
 |---|---|
 | `echtpy ingest` | Builds tables and links for the current project. One process, safe to re-run |
 | `echtpy why <file:line \| commit \| error \| "text">` | Prints the path with ids. No model |
-| `echtpy ask "<question>"` | A loop of about 400 lines on `claude-opus-5-5` with read-only tools. The first plan said 150 lines on `claude-haiku-5-5`: the fences, the timeouts and the raw record took the lines, and the model was changed so the answers are the ones a user would get |
+| `echtpy ask "<question>"` | A loop of about 430 lines on `claude-opus-5-5` with read-only tools, plus a 76-line worker that runs each query in a process of its own. The first plan said 150 lines on `claude-haiku-5-5`: the fences, the timeouts and the raw record took the lines, and the model was changed so the answers are the ones a user would get |
 | `echtpy eval` | Runs a question set with two toolsets and prints the comparison. Replays recorded runs with no key |
 | `echtpy init` | Adds about ten lines to the project's `CLAUDE.md` so the agent knows where the memory is |
 
