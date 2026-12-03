@@ -6,6 +6,8 @@ echtpy keeps every Claude Code session, prompt, tool call, commit and app error 
 
 ```
 $ echtpy demo
+The demo app raised the error below. echtpy traces it back to the commit, the session and the prompt behind it.
+
 Error err_96ad5d57ce  InvoiceError: invoice 0: unknown currency 'JPY': add its decimals to DECIMALS  2026-12-03 02:57 UTC
   at tally/invoice.py:61 in totals  (version cdca595, clean tree)
   <- Commit cdca595  "Round totals per currency from a DECIMALS table"  2026-12-03 02:57 UTC

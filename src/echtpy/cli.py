@@ -116,6 +116,7 @@ def run(args: argparse.Namespace) -> None:
             raise SystemExit(f"echtpy gate: no such file or directory: {e.filename}")
         print(gate.render(report))
         raise SystemExit(1 if report.findings else 0)
+    intro = None
     if args.command == "demo":
         outer = args
         args = parser().parse_args(outer.rest or ["why", "error"])
@@ -126,6 +127,8 @@ def run(args: argparse.Namespace) -> None:
         proj = demo.project(demo_dir)
         if args.command == "eval" and args.questions is None:
             args.questions = demo_dir / demo.QUESTIONS
+        if not outer.rest:
+            intro = demo.INTRO
     else:
         proj = project.resolve(repo=args.repo, store=args.store, log=args.log,
                                transcripts=args.transcripts, recorded_root=args.recorded_root)
@@ -145,6 +148,8 @@ def run(args: argparse.Namespace) -> None:
         if args.json:
             print(json.dumps(answer | ({"queries": queries} if args.show_query else {}), ensure_ascii=False))
         else:
+            if intro:
+                print(intro + "\n")
             print(why.render(answer))
             if args.show_query:
                 print()

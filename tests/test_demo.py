@@ -6,7 +6,7 @@ import subprocess
 import pytest
 
 import fixture
-from echtpy import cli
+from echtpy import cli, demo
 
 
 def git(cwd, *args) -> str:
@@ -61,6 +61,10 @@ def test_unpacks_once_and_answers_the_latest_error(clone, capsys):
 
     status, again, err = run(capsys, "demo")
     assert status == 0 and err == "" and again == out
+
+    # Only the bare command explains itself; a named command prints the answer alone.
+    status, named, _ = run(capsys, "demo", "why", "error")
+    assert status == 0 and out == demo.INTRO + "\n\n" + named
 
     status, out, _ = run(capsys, "demo", "why", "error", "--json")
     assert status == 0 and json.loads(out)["error"]["id"] == fixture.EXPECTED_WHY_LATEST

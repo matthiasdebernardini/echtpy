@@ -10,7 +10,7 @@ import duckdb
 import pytest
 import relate
 
-from echtpy import ask, cli, schema
+from echtpy import ask, cli, demo, schema
 
 DEMO = Path(__file__).resolve().parents[1] / "demo"
 SECRET_ENV = "ECHTPY_TEST_SECRET"
@@ -94,6 +94,8 @@ def test_the_latest_error_reaches_its_prompt_and_exact_edit(clone, capsys):
     status, out, _ = run(capsys, "demo")
     assert status == 0
     lines = out.splitlines()
+    assert lines[:2] == [demo.INTRO, ""]
+    lines = lines[2:]
     assert lines[0].startswith("Error err_") and "InvoiceError" in lines[0]
     assert [line.strip().split()[1] for line in lines[2:5]] == ["Commit", "Session", "Prompt"]
     assert "exact edit: found (Edit, tool call " in lines[5]

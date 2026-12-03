@@ -10,6 +10,9 @@ from echtpy.project import Project
 NOT_A_CLONE = "echtpy: no demo here; run echtpy demo from a clone of echtpy, which has demo/app.bundle"
 QUESTIONS = "questions.json"
 APP = "demo-app"
+# A bare "echtpy demo" opens with this: its answer starts with the word Error, which reads as echtpy failing.
+INTRO = ("The demo app raised the error below. echtpy traces it back to the commit, the session "
+         "and the prompt behind it.")
 
 
 def directory(cwd: Path) -> Path:
