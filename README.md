@@ -377,4 +377,15 @@ uv sync
 uv run pytest -q      # no key needed
 ```
 
+### Tested from a fresh clone
+
+On 2026-12-03 the repository was cloned into two clean Linux containers and run with no model key.
+
+| Container | What ran | Result |
+|---|---|---|
+| Debian trixie on arm64, with only git and uv installed | `uv run echtpy demo`, `demo eval`, `demo why` | All correct. The first answer came 6 s after the clone, with the download of Python and the packages in that time |
+| The Codespaces base image (`mcr.microsoft.com/devcontainers/base:debian`) on amd64, under emulation | The Codespaces setup script, every command under "Try it", `demo ingest`, the `relate` and `duckdb` command lines on the committed store, and the whole test suite | All correct. Setup took 23 s, `echtpy demo` 1.5 s, and 446 tests passed |
+
+It has not been run in a real GitHub Codespace: that needs the repository on GitHub. On a Mac the suite has 448 tests, because two hook tests also run under an older Python when one is installed.
+
 Python 3.13, `relate-db` 1.5.0 (the Relate command line is pinned to the same version: an older one cannot read a newer store), DuckDB 2.x. `PLAN.md` is the design and what was measured before building.
