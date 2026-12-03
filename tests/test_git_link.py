@@ -271,3 +271,90 @@ def test_errors_with_blame(env, capsys):
     assert got["err_00000000a2"]["blame_commit"] is None
     assert got["err_00000000a2"]["source_line"] == 3
     assert got["err_00000000a3"]["blame_commit"] is None
+
+
+GOOD = {"id": "err_00000000b1", "ts": "2026-12-01T12:00:00Z", "type": "ZeroDivisionError",
+        "message": "division by zero", "sha": None, "dirty": False,
+        "frames": [{"file": "calc.py", "line": 2, "function": "share"}]}
+
+
+def frame(**change):
+    return {**GOOD, "frames": [{**GOOD["frames"][0], **change}]}
+
+
+@pytest.mark.parametrize("bad", [
+    {**GOOD, "id": 7}, {**GOOD, "ts": 5}, {**GOOD, "sha": 123}, {**GOOD, "type": 1},
+    {**GOOD, "message": ["a"]}, {**GOOD, "dirty": "yes"}, {**GOOD, "dirty": None},
+    frame(file=3), frame(line=10**20), frame(line="2"), frame(line=True), frame(function=4),
+    {**GOOD, "frames": {"file": "calc.py"}}, {**GOOD, "frames": "calc.py"}, {**GOOD, "frames": ["calc.py"]},
+    {**GOOD, "ts": "0001-01-01T00:00:00+05:00"},
+], ids=lambda b: json.dumps(b)[:60])
+def test_a_badly_typed_log_line_is_skipped_not_fatal(env, capsys, bad):
+    repo, proj, con = env
+    write_log(proj, [json.dumps(bad), json.dumps(GOOD)])
+    errors.load(con, proj)
+    assert "skipped 1 malformed" in capsys.readouterr().err
+    assert con.execute("SELECT error_id, message FROM errors").fetchall() == [(GOOD["id"], GOOD["message"])]
+
+
+def test_a_lone_surrogate_is_kept_as_its_escape(env):
+    repo, proj, con = env
+    # json.dumps writes a lone surrogate as \udcff, as the hook does for str() of undecodable bytes.
+    write_log(proj, [json.dumps({**GOOD, "message": "unknown currency \udcff",
+                                 "frames": [{"file": "caf\udce9.py", "line": 1, "function": "f\udcff"}]})])
+    errors.load(con, proj)
+    assert con.execute("SELECT message, file, function FROM errors").fetchall() == [
+        ("unknown currency \\udcff", "caf\\udce9.py", "f\\udcff")]
+
+
+def test_dirty_error_on_a_line_that_is_not_code_at_that_sha_blames_nothing(env):
+    repo, proj, con = env
+    sha = commit(repo, "calc", BASE, {"calc.py": "def share(a, b):\n\n    # note\n    return a / b\n"})
+    write_log(proj, [error_line(f"err_00000000c{i}", sha, line=n, dirty=dirty)
+                     for i, (n, dirty) in enumerate([(1, True), (2, True), (3, True), (4, True), (5, True),
+                                                     (2, False)], 1)])
+    errors.load(con, proj)
+    got = dict(con.execute("SELECT error_id, blame_commit FROM errors").fetchall())
+    # Lines 2 and 3 are blank and a comment, and 5 is past the end: with uncommitted changes
+    # the failing line was never committed. Clean, a blank line is still blamed as git says.
+    assert got == {"err_00000000c1": sha, "err_00000000c2": None, "err_00000000c3": None,
+                   "err_00000000c4": sha, "err_00000000c5": None, "err_00000000c6": sha}
+
+
+def test_error_appended_to_a_cut_off_line_is_recovered(env, capsys):
+    repo, proj, con = env
+    sha = commit(repo, "calc", BASE, {"calc.py": "def share(a, b):\n    return a / b\n"})
+    # The app was killed in mid-write: the line stops short and has no newline. The hook then
+    # appends the next error to it.
+    cut = error_line("err_00000000d1", sha)[:80]
+    proj.log.mkdir(parents=True, exist_ok=True)
+    proj.errors_log.write_text(cut + error_line("err_00000000d2", sha) + "\n", encoding="utf-8")
+    errors.load(con, proj)
+    assert "skipped 1 malformed" in capsys.readouterr().err
+    assert con.execute("SELECT error_id, blame_commit FROM errors").fetchall() == [("err_00000000d2", sha)]
+
+
+def test_all_lines_of_a_file_are_blamed_by_one_git_process(env, monkeypatch):
+    repo, proj, con = env
+    first = commit(repo, "calc", BASE, {"calc.py": "".join(f"a{n} = {n}\n" for n in range(1, 41))})
+    second = commit(repo, "more", BASE + timedelta(hours=1),
+                    {"calc.py": "".join(f"a{n} = {n}\n" if n % 2 else f"b{n} = {n}\n" for n in range(1, 41))})
+    write_log(proj, [error_line(f"err_{n:010x}", second, line=n) for n in range(1, 41)])
+    calls = []
+    real = errors.subprocess.run
+    monkeypatch.setattr(errors.subprocess, "run", lambda *a, **k: calls.append(a[0]) or real(*a, **k))
+    errors.load(con, proj)
+    assert len(calls) == 1
+    got = dict(con.execute("SELECT line, blame_commit FROM errors").fetchall())
+    # The second commit rewrote the even lines.
+    assert got == {n: (first if n % 2 else second) for n in range(1, 41)}
+
+
+def test_a_line_past_the_end_does_not_cost_the_other_lines_their_blame(env):
+    repo, proj, con = env
+    sha = commit(repo, "calc", BASE, {"calc.py": "def share(a, b):\n    return a / b\n"})
+    write_log(proj, [error_line("err_00000000e1", sha, line=1), error_line("err_00000000e2", sha, line=2),
+                     error_line("err_00000000e3", sha, line=99)])
+    errors.load(con, proj)
+    assert dict(con.execute("SELECT error_id, blame_commit FROM errors").fetchall()) == {
+        "err_00000000e1": sha, "err_00000000e2": sha, "err_00000000e3": None}

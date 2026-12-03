@@ -1,4 +1,6 @@
-"""echtpy init: tell the project's coding agent where the memory is, and keep the memory out of git."""
+"""echtpy init: tell the project's coding agent where the memory is, keep the memory out of git,
+and put the error hook in the app."""
+from importlib import resources
 from pathlib import Path
 
 from echtpy.project import Project
@@ -16,10 +18,14 @@ echtpy keeps every Claude Code session, prompt, tool call, commit and app error 
 - `echtpy why <file:line | commit | error | "text">` walks from a line, a commit, an app error or a phrase back to the commit, the session and the prompts behind it. Add `--json` for the full ids.
 - Tables are Parquet files in `.echtpy/tables/`. Query them from the project root with `duckdb -init .echtpy/views.sql`.
 - Links are one Relate file, `.echtpy/links.rl`. Query it read-only: `relate query --database .echtpy/links.rl --read-only "MATCH (c:Commit) RETURN count(c)"`.
+- Put `import echtpy_hook` at the app's entry point so every uncaught error, in any thread, is logged to `.echtpy-log/errors.jsonl`; where the app catches an error itself, and in the function a multiprocessing child runs, call `echtpy_hook.record(*sys.exc_info())` in that handler. Then `echtpy why error` explains the latest one.
+- `echtpy_hook.py` must stay at the project root, so the import works only with the root on `sys.path`: start the app from the root as `python -m package.module` or as a script at the root. For an entry script in a subdirectory, run it with `PYTHONPATH=.` from the root.
 - Never edit `.echtpy/` by hand: it is rebuilt from the transcripts, git history and error log.
 """
 
 IGNORED = [".echtpy/", ".echtpy-log/"]
+
+HOOK = "echtpy_hook.py"
 
 
 def block() -> str:
@@ -66,7 +72,25 @@ def _gitignore(path: Path) -> str | None:
     return f"added {names} to {path.name}" if existed else f"created {path.name} with {names}"
 
 
+def hook() -> bytes:
+    """The error hook as shipped in the echtpy package."""
+    return resources.files("echtpy").joinpath(HOOK).read_bytes()
+
+
+def _hook(path: Path) -> str | None:
+    new = hook()
+    if not path.exists():
+        path.write_bytes(new)
+        return f"created {path.name}"
+    if path.read_bytes() == new:
+        return None
+    path.write_bytes(new)
+    return f"replaced {path.name} with the shipped version"
+
+
 def run(project: Project) -> list[str]:
-    """Write the echtpy block into CLAUDE.md and ignore the store and log; one line per change."""
-    changes = [_claude_md(project.repo / "CLAUDE.md"), _gitignore(project.repo / ".gitignore")]
+    """Write the echtpy block into CLAUDE.md, ignore the store and log, and copy the error hook
+    to the repo root, where it finds the repo; one line per change."""
+    changes = [_claude_md(project.repo / "CLAUDE.md"), _gitignore(project.repo / ".gitignore"),
+               _hook(project.repo / HOOK)]
     return [c for c in changes if c]

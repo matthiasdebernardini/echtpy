@@ -1,7 +1,8 @@
-"""echtpy why: from a line, a commit or a phrase back to the commit, the session and its prompts.
+"""echtpy why: from a line, a commit, an app error or a phrase back to the commit, the session
+and its prompts.
 
-No model: git blame and queries only. An engine supplies the facts about one commit or
-one prompt (cypher_* over the links file, sql_* over the tables alone); blame, the text
+No model: git blame and queries only. An engine supplies the facts about one commit, one
+prompt or one error (cypher_* over the links file, sql_* over the tables alone); blame, the text
 search, the exact edit, the answer's shape and its rendering are shared, so both engines
 give the same answer.
 """
@@ -60,6 +61,20 @@ RETURN s.id AS session, s.date AS date, s.prompts AS prompts, r.index AS index, 
   COLLECT { MATCH (s)-[:MADE]->(c:Commit) WHERE c.ms >= r.ms
             RETURN c {.hash, .short, .ms, .subject} ORDER BY c.ms, c.hash LIMIT $max_rows } AS commits"""
 
+# The newest error whose id starts with $prefix ("" for any), where it failed, the commit it
+# blames, and how many errors the prefix matches. The count comes first, once: as a COUNT
+# subquery in RETURN it ran for every matching error, and "why error" grew with the square
+# of the log.
+ERROR_FACTS = """\
+MATCH (x:Error) WHERE x.id STARTS WITH $prefix
+WITH count(x) AS matches
+MATCH (e:Error) WHERE e.id STARTS WITH $prefix
+OPTIONAL MATCH (e)-[a:AT]->(f:File)
+OPTIONAL MATCH (e)-[:BLAMES]->(c:Commit)
+RETURN e.id AS id, e.ms AS ms, e.type AS type, e.message AS message, e.sha AS sha, e.dirty AS dirty,
+  f.path AS file, a.line AS line, a.function AS function, c.hash AS blamed, matches
+ORDER BY ms DESC, id LIMIT 1"""
+
 # The SQL engine reads what the links file was built from (links.STEPS), so every join
 # below mirrors a node MATCH there: a row whose node is missing has no relationship either.
 
@@ -109,6 +124,15 @@ SELECT s.session_id AS session, strftime(s.started_at, '%Y-%m-%d') AS date, s.n_
             WHERE m.session_id = s.session_id AND epoch_ms(c.committed_at) >= epoch_ms(r.started_at)), []) AS commits
 FROM agent_runs r JOIN sessions s ON s.session_id = r.session_id
 WHERE r.run_id = $run"""
+
+ERROR_FACTS_SQL = """\
+SELECT e.error_id AS id, epoch_ms(e.occurred_at) AS ms, e.exc_type AS type, e.message, e.git_sha AS sha,
+  e.dirty, e.file, e.line, e.function, c.hash AS blamed,
+  (SELECT count(*) FROM errors x WHERE starts_with(x.error_id, $prefix)) AS matches
+FROM errors e
+LEFT JOIN commits c ON c.hash = e.blame_commit
+WHERE starts_with(e.error_id, $prefix)
+ORDER BY ms DESC, id LIMIT 1"""
 
 # The text search, the same for both engines: it is a question about the tables. Each word
 # is a parameter and is matched with contains(), so quotes, % and _ in the target are plain text.
@@ -181,6 +205,12 @@ class Sources:
 #    "index", "ms",
 #    "commits": [{"hash", "short", "ms", "subject"}]   commits the session MADE at or after
 #                                                      the run's start, oldest first; at most MAX_COMMITS}
+# error_facts(src, prefix) returns, for the newest error whose id starts with prefix ("" for any),
+#   {"id", "ms", "type", "message", "sha", "dirty",
+#    "file", "line", "function"   the innermost frame inside the repo, as AT holds it, or None,
+#    "blamed"                     the commit it BLAMES, or None,
+#    "matches"}                   how many errors the prefix matches
+#   or None when no error matches.
 # Times are epoch milliseconds, UTC. Engines record their queries through src.cypher or src.sql.
 
 def _commit_facts(rows: list[dict]) -> dict:
@@ -238,8 +268,22 @@ def sql_run_facts(src: Sources, run_id: str) -> dict:
     return _run_facts(src.sql(RUN_FACTS_SQL, {"run": run_id, "max_rows": MAX_COMMITS}))
 
 
+def _error_facts(rows: list[dict]) -> dict | None:
+    return {k: rows[0][k] for k in ("id", "ms", "type", "message", "sha", "dirty", "file", "line",
+                                    "function", "blamed", "matches")} if rows else None
+
+
+def cypher_error_facts(src: Sources, prefix: str) -> dict | None:
+    return _error_facts(src.cypher(ERROR_FACTS, {"prefix": prefix}))
+
+
+def sql_error_facts(src: Sources, prefix: str) -> dict | None:
+    return _error_facts(src.sql(ERROR_FACTS_SQL, {"prefix": prefix}))
+
+
 FACTS = {"cypher": cypher_facts, "sql": sql_facts}
 RUN_FACTS_BY_ENGINE = {"cypher": cypher_run_facts, "sql": sql_run_facts}
+ERROR_FACTS_BY_ENGINE = {"cypher": cypher_error_facts, "sql": sql_error_facts}
 
 
 # ---- deciding what the target is ------------------------------------------------------
@@ -331,6 +375,13 @@ def blame(project: Project, path: str, line: int) -> dict:
     return {"hash": None if h == UNCOMMITTED else h, "text": text}
 
 
+def line_at(project: Project, sha: str, path: str, line: int) -> str | None:
+    """The text of path:line at commit sha, or None when git does not have it."""
+    out = _git(project, "show", f"{sha}:{path}")
+    lines = out.stdout.splitlines()
+    return lines[line - 1] if out.returncode == 0 and 1 <= line <= len(lines) else None
+
+
 def _utc(ms: int) -> datetime:
     return datetime.fromtimestamp(ms / 1000, UTC)
 
@@ -410,7 +461,7 @@ def _commit_part(src: Sources, facts: dict) -> dict:
 
 
 def _empty(target: dict, engine: str) -> dict:
-    return {"target": target["target"], "kind": target["kind"], "engine": engine, "line": None,
+    return {"target": target["target"], "kind": target["kind"], "engine": engine, "error": None, "line": None,
             "commit": None, "session": None, "made": None, "prompts": [], "made_by": None,
             "continues": [], "changed": None, "exact_edit": None, "edits": None, "hits": None}
 
@@ -443,6 +494,47 @@ def text_answer(src: Sources, target: str) -> dict:
     return out
 
 
+def error_answer(src: Sources, target: str) -> tuple[dict, float]:
+    """The answer for "error" (the newest error) or an error id or prefix, and the ms git took.
+
+    The commit is the one the error BLAMES: git blame of the innermost frame inside the repo
+    at the version that ran. The exact edit looks for that line's text at that version.
+    """
+    e = ERROR_FACTS_BY_ENGINE[src.engine](src, "" if target == "error" else target)
+    if e is None:
+        raise UserError("no errors in the store" if target == "error" else f"no error {target} in the store")
+    if target != "error" and e["matches"] > 1:
+        raise UserError(f"error prefix {target} is ambiguous: it matches {e['matches']} errors")
+    (row,) = src.sql("SELECT frames FROM errors WHERE error_id = $id", {"id": e["id"]})
+    out = _empty({"kind": "error", "target": target}, src.engine)
+    out["error"] = {"id": e["id"], "time": _iso(e["ms"]), "type": e["type"], "message": e["message"],
+                    "sha": e["sha"], "dirty": e["dirty"], "file": e["file"], "line": e["line"],
+                    "function": e["function"], "frames": json.loads(row["frames"])}
+    if e["blamed"] is None:
+        # With uncommitted changes, git can know the version that ran and still blame nothing:
+        # the number points at a blank line, past the end or into a file not committed there,
+        # so the failing line was never committed.
+        # The sha is checked so a log line can never pass an option to git.
+        if not (e["dirty"] and e["file"] and re.fullmatch(r"[0-9a-f]{4,64}", e["sha"] or "")):
+            return out, 0.0
+        b0 = time.perf_counter()
+        known = _git(src.project, "cat-file", "-e", f"{e['sha']}^{{commit}}").returncode == 0
+        text = line_at(src.project, e["sha"], e["file"], e["line"]) if known else None
+        blame_ms = (time.perf_counter() - b0) * 1000
+        if known:
+            out["line"] = {"path": e["file"], "number": e["line"], "text": text, "commit": None}
+        return out, blame_ms
+    b0 = time.perf_counter()
+    text = line_at(src.project, e["sha"], e["file"], e["line"])
+    blame_ms = (time.perf_counter() - b0) * 1000
+    out["line"] = {"path": e["file"], "number": e["line"], "text": text, "commit": e["blamed"]}
+    facts = FACTS[src.engine](src, e["blamed"], e["file"])
+    out |= _commit_part(src, facts)
+    if facts["made"] and text is not None:
+        out["exact_edit"] = exact_edit(src, text, facts["edited"], facts["commit"]["ms"])
+    return out, blame_ms
+
+
 def _open(project: Project, engine: str) -> Sources:
     con = duckdb.connect()
     for t in schema.TABLE_NAMES:
@@ -460,12 +552,12 @@ def answer(project: Project, target: str, engine: str = "cypher") -> dict:
     if engine == "cypher" and not project.links.is_file():
         raise UserError(f"no links file at {project.links}; run echtpy ingest, or answer from the tables with --sql")
     t = resolve(project, target)
-    if t["kind"] == "error":
-        raise UserError("why for errors is not built yet")
     src = _open(project, engine)
     try:
         blame_ms = 0.0
-        if t["kind"] == "text":
+        if t["kind"] == "error":
+            out, blame_ms = error_answer(src, target)
+        elif t["kind"] == "text":
             out = text_answer(src, target)
         else:
             out = _empty(t, engine)
@@ -517,6 +609,20 @@ def _session_line(s: dict) -> str:
     return f"Session {s['id'][:8]}  {s['date']}, {_plural(s['prompts'], 'prompt')}"
 
 
+def _error_head(id_: str, type_: str | None, message: str | None, time_: str | None) -> str:
+    # As Python prints an exception: "Type: message", or the type alone when the message is empty.
+    what = type_ or "error"
+    if message:
+        what += f": {_one_line(message)}"
+    return f"Error {id_}  {what}  {_minute(time_)}"
+
+
+def _error_at(file: str | None, line: int | None, function: str | None = None) -> str:
+    if file is None:
+        return "no frame is inside the repo"
+    return f"at {file}:{line}" + (f" in {function}" if function else "")
+
+
 def _render_text(a: dict) -> str:
     hits = a["hits"]
     if not hits:
@@ -524,8 +630,8 @@ def _render_text(a: dict) -> str:
     out = [f"Text \"{a['target']}\": {_plural(len(hits), 'hit')}, newest first"]
     for h in hits:
         if h["kind"] == "error":
-            out.append(f"  Error {h['id']}  {h['type']}  \"{_one_line(h['message'])}\"  "
-                       f"at {h['file']}:{h['line']}  {_minute(h['time'])}")
+            out.append(f"  {_error_head(h['id'], h['type'], h['message'], h['time'])}")
+            out.append(f"    {_error_at(h['file'], h['line'])}")
         elif h["kind"] == "prompt":
             s = h["session"]
             of = f" of {s['prompts']}" if s else ""
@@ -547,10 +653,86 @@ def _render_text(a: dict) -> str:
     return "\n".join(out)
 
 
+def _commit_lines(a: dict, arrow: str) -> tuple[list[str], list[str], str]:
+    """A commit answer in three parts: the walk from the commit to its prompt, the prompts and
+    files below it, and the ids for the last line."""
+    c, s = a["commit"], a["session"]
+    walk = [f"{arrow}Commit {c['short']}  \"{c['subject']}\"  {_minute(c['time'])}"]
+    tail = []
+    ids = f"commit={c['hash']}"
+    if s is None:
+        walk.append("     no session in the history made this commit")
+    else:
+        walk.append(f"  <- Session {s['id'][:8]}  {s['date']}, {_plural(s['prompts'], 'prompt')}  "
+                    f"(rule: {a['made']['rule']})")
+        by = a["made_by"]
+        if by:
+            text = next(p["text"] for p in a["prompts"] if p["made_commit"])
+            walk.append(f"  <- Prompt {by['index']} of {s['prompts']}  \"{_one_line(text)}\"")
+        else:
+            walk.append(f"  <- Prompt ? of {s['prompts']}  (no prompt started before the commit)")
+        e = a["exact_edit"]
+        if e and e["found"]:
+            walk.append(f"     exact edit: found ({e['tool']}, tool call {e['tool_call_id']}, prompt {e['index']})")
+        elif e:
+            walk.append(f"     exact edit: not found: {e['reason']}")
+        for k in a["continues"]:
+            walk.append(f"     continues session {k['session'][:8]} (via commit {k['via'][:7]})")
+        tail.append("Prompts in this session up to the commit:")
+        for p in a["prompts"]:
+            tail.append(f"  {'*' if p['made_commit'] else ' '}{p['index']:>3}. {_one_line(p['text'])}")
+        ids += f" session={s['id']} run={by['run_id'] if by else '-'}"
+    files = a["changed"]["files"]
+    tail.append(f"Files the commit changed: {len(files)}")
+    tail += [f"  {f}" for f in files[:MAX_FILES]]
+    if len(files) > MAX_FILES:
+        tail.append(f"  ... and {len(files) - MAX_FILES} more")
+    return walk, tail, ids
+
+
+def _render_error(a: dict) -> str:
+    e = a["error"]
+    out = [_error_head(e["id"], e["type"], e["message"], e["time"])]
+    at = f"  {_error_at(e['file'], e['line'], e['function'])}"
+    if e["file"] is None:
+        out.append(at)
+        out.append(f"ids: error={e['id']}")
+        return "\n".join(out)
+    if e["sha"] is None:
+        version = "no version recorded"
+    elif e["dirty"]:
+        version = f"version {e['sha'][:7]}, uncommitted changes when it ran"
+        if a["commit"]:
+            version += ", so the commit is the last committed version of that line"
+    else:
+        version = f"version {e['sha'][:7]}, clean tree"
+    out.append(f"{at}  ({version})")
+    walk, tail, ids = _commit_lines(a, "  <- ") if a["commit"] else ([], [], "")
+    if a["line"] and not a["commit"]:
+        where = f"line {e['line']} of {e['file']} at {e['sha'][:7]}"
+        exists = "does not exist" if a["line"]["text"] is None else None
+        if e["frames"][-1].get("text") is not None:
+            # The logged text did not match: uncommitted changes may have moved the line, so
+            # it may well have been committed at another number.
+            walk = [f"  the failing line cannot be placed at the committed version: {where} "
+                    + (exists or "is not the line that ran") + ", so no commit is blamed"]
+        else:
+            walk = [f"  the failing line was not committed: {where} " + (exists or "is not code")
+                    + ", so no commit wrote it"]
+    out += walk or ["  the version that ran is not known, so the line cannot be blamed"]
+    out.append("Frames inside the repo, outermost first:")
+    out += [f"  {f['file']}:{f['line']}" + (f" in {f['function']}" if f["function"] else "") for f in e["frames"]]
+    out += tail
+    out.append(f"ids: error={e['id']}" + (f" {ids}" if ids else ""))
+    return "\n".join(out)
+
+
 def render(a: dict) -> str:
     """The answer as the lines a person reads."""
     if a["kind"] == "text":
         return _render_text(a)
+    if a["kind"] == "error":
+        return _render_error(a)
     out = []
     arrow = "  <- " if a["line"] else ""
     if a["line"]:
@@ -565,37 +747,8 @@ def render(a: dict) -> str:
             if not a["edits"]:
                 out.append("  none: no run in the history edited this file")
             return "\n".join(out)
-    c, s = a["commit"], a["session"]
-    out.append(f"{arrow}Commit {c['short']}  \"{c['subject']}\"  {_minute(c['time'])}")
-    ids = f"ids: commit={c['hash']}"
-    if s is None:
-        out.append("     no session in the history made this commit")
-    else:
-        out.append(f"  <- Session {s['id'][:8]}  {s['date']}, {_plural(s['prompts'], 'prompt')}  "
-                   f"(rule: {a['made']['rule']})")
-        by = a["made_by"]
-        if by:
-            text = next(p["text"] for p in a["prompts"] if p["made_commit"])
-            out.append(f"  <- Prompt {by['index']} of {s['prompts']}  \"{_one_line(text)}\"")
-        else:
-            out.append(f"  <- Prompt ? of {s['prompts']}  (no prompt started before the commit)")
-        e = a["exact_edit"]
-        if e and e["found"]:
-            out.append(f"     exact edit: found ({e['tool']}, tool call {e['tool_call_id']}, prompt {e['index']})")
-        elif e:
-            out.append(f"     exact edit: not found: {e['reason']}")
-        for k in a["continues"]:
-            out.append(f"     continues session {k['session'][:8]} (via commit {k['via'][:7]})")
-        out.append("Prompts in this session up to the commit:")
-        for p in a["prompts"]:
-            out.append(f"  {'*' if p['made_commit'] else ' '}{p['index']:>3}. {_one_line(p['text'])}")
-        ids += f" session={s['id']} run={by['run_id'] if by else '-'}"
-    files = a["changed"]["files"]
-    out.append(f"Files the commit changed: {len(files)}")
-    out += [f"  {f}" for f in files[:MAX_FILES]]
-    if len(files) > MAX_FILES:
-        out.append(f"  ... and {len(files) - MAX_FILES} more")
-    out.append(ids)
+    walk, tail, ids = _commit_lines(a, arrow)
+    out += walk + tail + [f"ids: {ids}"]
     return "\n".join(out)
 
 

@@ -6,12 +6,15 @@ from echtpy import cli, init
 from echtpy.project import Project
 
 BLOCK = init.block()
+HOOK = (Path(init.__file__).parent / "echtpy_hook.py").read_bytes()
 
 
 @pytest.fixture
 def proj(tmp_path):
     repo = tmp_path / "app"
     repo.mkdir()
+    # The hook is already in place, so the CLAUDE.md and .gitignore cases see only their own changes.
+    (repo / "echtpy_hook.py").write_bytes(HOOK)
     return Project(repo=repo, store=repo / ".echtpy", log=repo / ".echtpy-log",
                    transcripts=tmp_path / "claude" / "projects", recorded_root=repo)
 
@@ -24,22 +27,47 @@ def gitignore(p: Project) -> Path:
     return p.repo / ".gitignore"
 
 
+def hook(p: Project) -> Path:
+    return p.repo / "echtpy_hook.py"
+
+
 def test_block_is_about_ten_lines_and_names_the_commands():
     lines = BLOCK.splitlines()
     assert lines[0] == "<!-- echtpy:start -->" and lines[-1] == "<!-- echtpy:end -->"
     assert 8 <= len(lines) <= 14
     for must in ("echtpy ingest", "echtpy why", "--json", ".echtpy/tables/",
                  "duckdb -init .echtpy/views.sql",
-                 "relate query --database .echtpy/links.rl --read-only", "by hand"):
+                 "relate query --database .echtpy/links.rl --read-only", "by hand",
+                 "import echtpy_hook", ".echtpy-log/errors.jsonl",
+                 "echtpy_hook.record(*sys.exc_info())", "echtpy why error"):
         assert must in BLOCK
 
 
 def test_fresh_repo(proj):
+    hook(proj).unlink()
     assert init.run(proj) == ["created CLAUDE.md with the echtpy block",
-                              "created .gitignore with .echtpy/, .echtpy-log/"]
+                              "created .gitignore with .echtpy/, .echtpy-log/",
+                              "created echtpy_hook.py"]
     assert claude_md(proj).read_bytes() == (BLOCK + "\n").encode()
     assert gitignore(proj).read_bytes() == b".echtpy/\n.echtpy-log/\n"
+    assert hook(proj).read_bytes() == HOOK
     assert init.run(proj) == []
+
+
+def test_hook_that_differs_is_replaced_and_not_ignored(proj):
+    hook(proj).write_bytes(b"# an older hook\n")
+    claude_md(proj).write_bytes((BLOCK + "\n").encode())
+    assert init.run(proj) == ["created .gitignore with .echtpy/, .echtpy-log/",
+                              "replaced echtpy_hook.py with the shipped version"]
+    assert hook(proj).read_bytes() == HOOK
+    # It is app source: committed with the app, so git must see it.
+    assert b"echtpy_hook" not in gitignore(proj).read_bytes()
+    assert init.run(proj) == []
+
+
+def test_hook_is_the_shipped_package_resource():
+    # importlib.resources, not a path beside init.py, so it is found inside a wheel too.
+    assert init.hook() == HOOK
 
 
 @pytest.mark.parametrize("old", [b"# My app\n\nUse tabs.\n", b"# My app\r\nno final newline"])

@@ -28,6 +28,9 @@ Timeline (UTC). Each transcript record advances the clock one second.
 
 Errors: err_00000000a1 ran at C4 and failed in store.py line 2, which C2 wrote,
 so it blames C2. err_00000000b2 names a sha the repo does not have.
+add_errors() appends two more, which build() leaves out so the counts above hold:
+err_00000000c3 ran at C5 with uncommitted changes and failed in store.py line 6, which
+C4 wrote; err_00000000d4 ran at C5 with no frame inside the repo.
 """
 import json
 import os
@@ -50,6 +53,8 @@ S3 = "11111111-0000-4000-8000-000000000003"
 S4 = "11111111-0000-4000-8000-000000000004"
 ERR_BLAMED = "err_00000000a1"
 ERR_UNKNOWN = "err_00000000b2"
+ERR_DIRTY = "err_00000000c3"
+ERR_NO_FRAME = "err_00000000d4"
 UNKNOWN_SHA = "0123456789abcdef0123456789abcdef01234567"
 
 APP_V1 = '''import sys
@@ -169,6 +174,19 @@ EXPECTED_WHY_PROMPT_COMMITS = {
     "run the tests": ("s2_prompt2", []),
     "cut a release": ("s3_prompt", ["C4"]),
 }
+# echtpy why, per error: (the commit that ran, the commit it blames, the exact edit as in
+# EXPECTED_WHY_LINES), with None for the blamed commit when it cannot be blamed. The blamed
+# commits' sessions and prompts are in EXPECTED_WHY_COMMITS.
+EXPECTED_WHY_ERRORS = {
+    ERR_BLAMED: ("C4", "C2", "s1_write"),
+    ERR_UNKNOWN: (None, None, None),     # its sha is not in the repo
+    ERR_DIRTY: ("C5", "C4", "the session edited the file 1 time but none wrote this text"),
+    ERR_NO_FRAME: ("C5", None, None),
+}
+# "error" names the newest error by time: in build()'s log, and after add_errors(), whose
+# newest error is not its last line.
+EXPECTED_WHY_LATEST = ERR_UNKNOWN
+EXPECTED_WHY_LATEST_ADDED = ERR_DIRTY
 
 
 @dataclass
@@ -317,3 +335,17 @@ def build(root: Path) -> Fixture:
     ]
     (fx.log / "errors.jsonl").write_text("".join(json.dumps(e) + "\n" for e in errors))
     return fx
+
+
+def add_errors(fx: Fixture) -> None:
+    """Append the dirty-tree error and the error with no frame inside the repo to the log."""
+    errors = [
+        {"id": ERR_DIRTY, "ts": "2026-12-08T12:00:00Z", "type": "TypeError",
+         "message": "object of type 'int' has no len()", "sha": fx.commits["C5"], "dirty": True,
+         "frames": [{"file": "app.py", "line": 7, "function": "main"},
+                    {"file": "store.py", "line": 6, "function": "count"}]},
+        {"id": ERR_NO_FRAME, "ts": "2026-12-08T11:00:00Z", "type": "KeyboardInterrupt",
+         "message": "", "sha": fx.commits["C5"], "dirty": False, "frames": []},
+    ]
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write("".join(json.dumps(e) + "\n" for e in errors))

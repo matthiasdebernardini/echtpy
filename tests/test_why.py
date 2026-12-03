@@ -164,8 +164,6 @@ def test_user_errors(fx, capsys, tmp_path):
     assert "not a file tracked by git" in user_error(fx, capsys, "notes.txt:1")
     assert "out of range" in user_error(fx, capsys, "store.py:99")
     assert "out of range" in user_error(fx, capsys, "store.py:0")
-    assert "not built yet" in user_error(fx, capsys, "error")
-    assert "not built yet" in user_error(fx, capsys, fixture.ERR_BLAMED)
 
     fx.store = tmp_path / "no-store"
     assert "run echtpy ingest" in user_error(fx, capsys, "store.py:2")
@@ -393,3 +391,272 @@ def test_exact_edit_skips_calls_after_the_commit():
                "tool_calls": ["before", "after"]}]
     e = why.exact_edit(src, "    return total", edited, 2000)
     assert e["found"] and e["tool_call_id"] == "before" and e["tool"] == "Edit"
+
+
+# ---- errors -----------------------------------------------------------------------------
+
+@pytest.fixture
+def fx_added(tmp_path, monkeypatch, capsys):
+    """The fixture with add_errors()'s dirty-tree error and error with no frame inside the repo."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
+    fx = fixture.build(tmp_path)
+    fixture.add_errors(fx)
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    return fx
+
+
+def check_error(fx, a: dict, error_id: str) -> None:
+    ran, blamed, exact = fixture.EXPECTED_WHY_ERRORS[error_id]
+    assert a["kind"] == "error" and a["error"]["id"] == error_id
+    if ran is not None:
+        assert a["error"]["sha"] == fx.commits[ran]
+    if blamed is None:
+        assert a["commit"] is None and a["line"] is None and a["exact_edit"] is None
+        return
+    assert a["line"]["commit"] == fx.commits[blamed]
+    check_commit(fx, a, blamed)
+    e = a["exact_edit"]
+    if exact in fx.tool_calls:
+        assert e["found"] and e["tool_call_id"] == fx.tool_calls[exact]
+    else:
+        assert not e["found"] and e["reason"] == exact
+
+
+def test_every_error(fx_added, capsys):
+    for error_id in fixture.EXPECTED_WHY_ERRORS:
+        check_error(fx_added, answer(fx_added, capsys, error_id), error_id)
+
+
+def test_error_blamed_to_a_session_commit(fx, capsys):
+    _, out, _ = run(fx, capsys, fixture.ERR_BLAMED)
+    c2, c4 = fx.commits["C2"], fx.commits["C4"]
+    assert out.splitlines() == [
+        "Error err_00000000a1  ZeroDivisionError: division by zero  2026-12-07 10:00 UTC",
+        f"  at store.py:2 in total  (version {c4[:7]}, clean tree)",
+        f'  <- Commit {c2[:7]}  "add store"  2026-12-06 14:00 UTC',
+        f"  <- Session {fixture.S1[:8]}  2026-12-06, 2 prompts  (rule: hash_in_output)",
+        '  <- Prompt 1 of 2  "add a store module with a total function"',
+        f"     exact edit: found (Write, tool call {fx.tool_calls['s1_write']}, prompt 1)",
+        "Frames inside the repo, outermost first:",
+        "  app.py:7 in main",
+        "  store.py:2 in total",
+        "Prompts in this session up to the commit:",
+        "  *  1. add a store module with a total function",
+        "Files the commit changed: 1",
+        "  store.py",
+        f"ids: error={fixture.ERR_BLAMED} commit={c2} session={fixture.S1} run={fx.runs['s1_prompt']}",
+    ]
+
+
+def test_error_with_an_unknown_sha(fx, capsys):
+    a = answer(fx, capsys, fixture.ERR_UNKNOWN)
+    check_error(fx, a, fixture.ERR_UNKNOWN)
+    assert a["error"]["sha"] == fixture.UNKNOWN_SHA
+    _, out, _ = run(fx, capsys, fixture.ERR_UNKNOWN)
+    assert out.splitlines() == [
+        "Error err_00000000b2  ValueError: could not convert string to float: 'x'  2026-12-07 11:00 UTC",
+        f"  at app.py:7 in main  (version {fixture.UNKNOWN_SHA[:7]}, uncommitted changes when it ran)",
+        "  the version that ran is not known, so the line cannot be blamed",
+        "Frames inside the repo, outermost first:",
+        "  app.py:7 in main",
+        f"ids: error={fixture.ERR_UNKNOWN}",
+    ]
+
+
+def test_error_word_is_the_latest(fx, capsys):
+    a = answer(fx, capsys, "error")
+    assert a["target"] == "error" and a["error"]["id"] == fixture.EXPECTED_WHY_LATEST
+    check_error(fx, a, fixture.EXPECTED_WHY_LATEST)
+
+
+def test_error_word_is_the_newest_by_time(fx_added, capsys):
+    # The newest error by time, not the last line of the log.
+    a = answer(fx_added, capsys, "error")
+    assert a["error"]["id"] == fixture.EXPECTED_WHY_LATEST_ADDED
+    check_error(fx_added, a, fixture.EXPECTED_WHY_LATEST_ADDED)
+
+
+def test_error_prefix(fx, capsys):
+    a = answer(fx, capsys, fixture.ERR_BLAMED[:-1])
+    assert a["target"] == fixture.ERR_BLAMED[:-1]
+    check_error(fx, a, fixture.ERR_BLAMED)
+
+
+def test_ambiguous_and_unknown_error(fx, capsys):
+    common = "err_00000000"
+    assert all(e.startswith(common) for e in (fixture.ERR_BLAMED, fixture.ERR_UNKNOWN))
+    assert "ambiguous" in user_error(fx, capsys, common)
+    assert "ambiguous" in user_error(fx, capsys, common, "--sql")
+    assert "no error err_ff" in user_error(fx, capsys, "err_ff")
+    assert "no error err_ff" in user_error(fx, capsys, "err_ff", "--sql")
+
+
+def test_no_errors_at_all(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
+    fx = fixture.build(tmp_path)
+    (fx.log / "errors.jsonl").unlink()
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    for engine in [[], ["--sql"]]:
+        assert "no errors" in user_error(fx, capsys, "error", *engine)
+        assert "no error" in user_error(fx, capsys, fixture.ERR_BLAMED, *engine)
+
+
+def test_error_with_no_frame_in_the_repo(fx_added, capsys):
+    a = answer(fx_added, capsys, fixture.ERR_NO_FRAME)
+    check_error(fx_added, a, fixture.ERR_NO_FRAME)
+    assert a["error"]["file"] is None and a["error"]["frames"] == []
+    _, out, _ = run(fx_added, capsys, fixture.ERR_NO_FRAME)
+    assert out.splitlines() == [
+        "Error err_00000000d4  KeyboardInterrupt  2026-12-08 11:00 UTC",
+        "  no frame is inside the repo",
+        f"ids: error={fixture.ERR_NO_FRAME}",
+    ]
+
+
+def test_dirty_tree_error(fx_added, capsys):
+    a = answer(fx_added, capsys, fixture.ERR_DIRTY)
+    check_error(fx_added, a, fixture.ERR_DIRTY)
+    assert a["error"]["dirty"] is True
+    # The line as it was at the version that ran.
+    assert a["line"] == {"path": "store.py", "number": 6, "text": "    return len(items)",
+                         "commit": fx_added.commits["C4"]}
+    _, out, _ = run(fx_added, capsys, fixture.ERR_DIRTY)
+    lines = out.splitlines()
+    assert lines[1] == (f"  at store.py:6 in count  (version {fx_added.commits['C5'][:7]}, uncommitted changes "
+                        "when it ran, so the commit is the last committed version of that line)")
+    assert lines[2] == f'  <- Commit {fx_added.commits["C4"][:7]}  "add count"  2026-12-07 09:00 UTC'
+    assert lines[3] == f"  <- Session {fixture.S3[:8]}  2026-12-07, 1 prompt  (rule: shell_call_window)"
+
+
+def test_error_json_fields(fx, capsys):
+    a = answer(fx, capsys, fixture.ERR_BLAMED)
+    assert a["engine"] == "cypher" and a["target"] == fixture.ERR_BLAMED
+    assert a["error"] == {
+        "id": fixture.ERR_BLAMED, "time": "2026-12-07T10:00:00Z", "type": "ZeroDivisionError",
+        "message": "division by zero", "sha": fx.commits["C4"], "dirty": False,
+        "file": "store.py", "line": 2, "function": "total",
+        "frames": [{"file": "app.py", "line": 7, "function": "main"},
+                   {"file": "store.py", "line": 2, "function": "total"}]}
+    assert a["line"] == {"path": "store.py", "number": 2, "text": "    return sum(prices) / len(prices)",
+                         "commit": fx.commits["C2"]}
+    assert a["made"] == {"rule": "hash_in_output", "run_id": fx.runs["s1_prompt"],
+                         "tool_call_id": fx.tool_calls["s1_commit"]}
+    assert a["made_by"] == {"run_id": fx.runs["s1_prompt"], "index": 1}
+    assert a["changed"] == {"count": 1, "files": ["store.py"]}
+    assert set(a["ms"]) == {"blame", "query", "total"}
+    assert "queries" not in a
+    _, out, _ = run(fx, capsys, "error", "--json", "--show-query")
+    assert json.loads(out)["queries"][0]["params"] == {"prefix": ""}
+
+
+def test_error_hit_short_form_matches_the_error_answer(fx, capsys):
+    _, hit_out, _ = run(fx, capsys, "division")
+    _, out, _ = run(fx, capsys, fixture.ERR_BLAMED)
+    head, at = out.splitlines()[:2]
+    assert hit_out.splitlines()[1:] == [f"  {head}", "    at store.py:2"]
+    assert at.startswith("  at store.py:2 ")
+
+
+def test_error_show_query_runs_in_relate(fx, capsys):
+    exe = links.relate_cli()
+    if exe is None:
+        pytest.skip("the relate command line is not on PATH at the pinned version")
+    _, out, _ = run(fx, capsys, fixture.ERR_BLAMED[:-1], "--show-query")
+    paste = next(line for line in out.splitlines() if line.startswith("paste: "))
+    argv = shlex.split(paste.removeprefix("paste: "))
+    assert argv[:2] == ["relate", "query"]
+    res = subprocess.run([exe, *argv[1:], "--json"], capture_output=True, text=True, check=True)
+    (row,) = json.loads(res.stdout)["data"]
+    assert row["id"] == fixture.ERR_BLAMED and row["blamed"] == fx.commits["C2"] and row["matches"] == 1
+
+
+def test_error_show_query_pastes_into_duckdb(fx, capsys):
+    got = duckdb_pastes(fx, capsys, fixture.ERR_BLAMED, "--sql")
+    assert fx.commits["C2"] in got and fixture.S1 in got
+    assert fx.tool_calls["s1_write"] in got
+    # With Cypher, only the frames come from the tables.
+    got = duckdb_pastes(fx, capsys, "error")
+    assert "app.py" in got
+
+
+def uncommitted_error(fx, error_id: str, minute: int, file: str, line: int) -> dict:
+    return {"id": error_id, "ts": f"2026-12-08T13:{minute:02d}:00Z", "type": "NameError",
+            "message": "name 'x' is not defined", "sha": fx.commits["C5"], "dirty": True,
+            "frames": [{"file": "app.py", "line": 7, "function": "main"},
+                       {"file": file, "line": line, "function": "count"}]}
+
+
+@pytest.mark.parametrize("file, line, why_not", [
+    ("store.py", 3, "is not code"),         # blank at C5: the failing line was inserted since
+    ("store.py", 9, "does not exist"),      # C5's store.py has 6 lines
+    ("new.py", 1, "does not exist"),        # a file not committed at all
+])
+def test_dirty_error_on_a_line_never_committed_names_no_commit(fx, capsys, file, line, why_not):
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, "err_00000000e1", 0, file, line)) + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = answer(fx, capsys, "err_00000000e1")
+    assert a["commit"] is None and a["session"] is None and a["exact_edit"] is None
+    assert a["line"] == {"path": file, "number": line, "text": "" if why_not == "is not code" else None,
+                         "commit": None}
+    _, sql, _ = run(fx, capsys, "err_00000000e1", "--json", "--sql")
+    sql = json.loads(sql)
+    assert {k: v for k, v in sql.items() if k not in ("engine", "ms")} == \
+        {k: v for k, v in a.items() if k not in ("engine", "ms")}
+    _, out, _ = run(fx, capsys, "err_00000000e1")
+    c5 = fx.commits["C5"][:7]
+    assert out.splitlines() == [
+        "Error err_00000000e1  NameError: name 'x' is not defined  2026-12-08 13:00 UTC",
+        f"  at {file}:{line} in count  (version {c5}, uncommitted changes when it ran)",
+        f"  the failing line was not committed: line {line} of {file} at {c5} {why_not}, so no commit wrote it",
+        "Frames inside the repo, outermost first:",
+        "  app.py:7 in main",
+        f"  {file}:{line} in count",
+        "ids: error=err_00000000e1",
+    ]
+
+
+@pytest.mark.parametrize("line, why_not", [
+    (5, "is not the line that ran"),  # uncommitted changes moved it down one line
+    (9, "does not exist"),            # past the end of C5's store.py
+    (6, None),                        # the same line at C5, so it is blamed
+])
+def test_dirty_error_whose_logged_text_is_not_at_that_number(fx, capsys, line, why_not):
+    e = uncommitted_error(fx, "err_00000000e2", 0, "store.py", line)
+    e["frames"][-1]["text"] = "return len(items)"
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(e) + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = answer(fx, capsys, "err_00000000e2")
+    _, sql, _ = run(fx, capsys, "err_00000000e2", "--json", "--sql")
+    sql = json.loads(sql)
+    assert {k: v for k, v in sql.items() if k not in ("engine", "ms")} == \
+        {k: v for k, v in a.items() if k not in ("engine", "ms")}
+    _, out, _ = run(fx, capsys, "err_00000000e2")
+    c5 = fx.commits["C5"][:7]
+    if why_not is None:
+        assert a["line"]["commit"] == fx.commits["C4"] == a["commit"]["hash"]
+        assert out.splitlines()[2].startswith(f"  <- Commit {fx.commits['C4'][:7]}")
+        return
+    assert a["commit"] is None and a["session"] is None and a["exact_edit"] is None
+    assert a["line"]["commit"] is None
+    assert out.splitlines()[2] == (f"  the failing line cannot be placed at the committed version: line {line} "
+                                   f"of store.py at {c5} {why_not}, so no commit is blamed")
+
+def test_latest_error_takes_time_linear_in_the_log(fx, capsys):
+    # The prefix count once ran inside RETURN for every error, so 1,000 errors took 0.6 s and
+    # 10,000 took 49 s on Cypher. With 3,000 the quadratic form took several seconds.
+    with (fx.log / "errors.jsonl").open("a") as f:
+        for i in range(3000):
+            e = uncommitted_error(fx, f"err_1{i:09x}", i % 60, "store.py", 6)
+            f.write(json.dumps(e | {"ts": f"2026-12-09T{i // 3600:02d}:{i // 60 % 60:02d}:{i % 60:02d}Z"}) + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = answer(fx, capsys, "error")
+    assert a["error"]["id"] == f"err_1{2999:09x}"
+    assert a["ms"]["query"] < 1500
+    assert "ambiguous" in user_error(fx, capsys, "err_1")
