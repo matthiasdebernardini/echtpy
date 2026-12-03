@@ -196,7 +196,7 @@ def test_json_shape(fx, capsys):
     assert "history" not in plain and set(a) == set(plain) | {"history", "history_end"}
     for v in a["history"]:
         assert set(v) == {"path", "number", "text", "commit", "session", "made", "prompts", "made_by",
-                          "continues", "changed"}
+                          "continues", "changed", "tasks"}
     # Without --history the answer and its text are as before.
     assert {k: a[k] for k in plain if k != "ms"} == {k: plain[k] for k in plain if k != "ms"}
 
