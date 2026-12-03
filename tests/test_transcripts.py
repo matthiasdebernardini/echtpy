@@ -39,9 +39,9 @@ def sid(n: int) -> str:
     return f"00000000-0000-4000-8000-{n:012d}"
 
 
-def load(repo, cc, tmp_path, name="build"):
+def load(repo, cc, tmp_path, name="build", root=ROOT):
     """Run the transcript loader and ingest's SQL step into a fresh staging database."""
-    proj = project.resolve(repo=repo, store=tmp_path / name, transcripts=cc, recorded_root=ROOT)
+    proj = project.resolve(repo=repo, store=tmp_path / name, transcripts=cc, recorded_root=root)
     build = store.new_build(proj.store)
     con = store.open_staging(build)
     transcripts.load(con, proj)
@@ -250,23 +250,104 @@ def test_neighbour_with_longer_name_is_ignored(repo, cc, tmp_path):
 
 
 def test_deleted_sibling_worktree_is_mapped(repo, cc, tmp_path):
+    # Edits first; the commit printing a hash of this repo, made there, comes later and proves it.
     w = Transcript(sid(1), "/home/dev/app-fix-totals")
     w.prompt("fix totals in a worktree")
     w.tool("Edit", {"file_path": "/home/dev/app-fix-totals/src/total.py", "old_string": "1", "new_string": "2"},
            "ok", tool_use_result=edit_result("/home/dev/app-fix-totals/src/total.py"))
     w.tool("Write", {"file_path": "/home/dev/app-fix-totals/brand_new.py", "content": "x"}, "ok",
            tool_use_result=write_result("/home/dev/app-fix-totals/brand_new.py"))
+    w.bash_commit("git commit -am 'first'", head_sha(repo)[:7], "first")
     w.write(cc)
     # A sibling session that only proves itself through a commit hash of this repo.
     c = Transcript(sid(2), "/home/dev/app-wt2")
     c.prompt("commit from another worktree")
     c.bash_commit("git commit -m 'first'", head_sha(repo)[:7], "first")
     c.write(cc)
+    # A removed worktree whose session only edited files: a shared file name is no evidence.
+    e = Transcript(sid(3), "/home/dev/app-old")
+    e.prompt("edit in a worktree that is gone")
+    e.tool("Edit", {"file_path": "/home/dev/app-old/src/total.py", "old_string": "1", "new_string": "2"}, "ok")
+    e.write(cc)
     con = load(repo, cc, tmp_path)
 
     assert rows(con, "SELECT session_id FROM sessions ORDER BY 1") == [(sid(1),), (sid(2),)]
     assert rows(con, "SELECT rel_path, kind, write_type FROM file_touches ORDER BY started_at") == [
         ("src/total.py", "edit", None), (None, "write", "create")]
+    assert rows(con, "SELECT DISTINCT session_id, in_repo FROM tool_calls ORDER BY 1") == [
+        (sid(1), True), (sid(2), True)]
+
+
+def test_neighbour_project_sharing_a_file_name_is_ignored(repo, cc, tmp_path):
+    # /home/dev/app-gateway is its own project; app.py also exists in this repo's history.
+    n = Transcript(sid(1), "/home/dev/app-gateway")
+    n.prompt("edit the gateway")
+    n.tool("Edit", {"file_path": "/home/dev/app-gateway/app.py", "old_string": "a", "new_string": "b"}, "ok",
+           tool_use_result=edit_result("/home/dev/app-gateway/app.py"))
+    n.tool("Bash", {"command": "ls"}, "app.py", tool_use_result=bash_result("app.py"))
+    n.write(cc)
+    con = load(repo, cc, tmp_path)
+    for table in transcripts.TABLES:
+        assert rows(con, f"SELECT count(*) FROM {table}") == [(0,)], table
+
+
+def test_repo_session_editing_a_neighbour_has_no_rel_path(repo, cc, tmp_path):
+    t = Transcript(sid(1), ROOT)
+    t.prompt("copy a fix over")
+    t.tool("Edit", {"file_path": f"{ROOT}/app.py", "old_string": "a", "new_string": "b"}, "ok")
+    t.tool("Edit", {"file_path": "/home/dev/app-gateway/app.py", "old_string": "a", "new_string": "b"}, "ok")
+    t.cwd = "/home/dev/app-gateway"
+    t.tool("Bash", {"command": "make"}, "ok", tool_use_result=bash_result("ok"))
+    t.write(cc)
+    con = load(repo, cc, tmp_path)
+    assert rows(con, "SELECT file_path, rel_path FROM file_touches ORDER BY started_at") == [
+        (f"{ROOT}/app.py", "app.py"), ("/home/dev/app-gateway/app.py", None)]
+    assert rows(con, "SELECT in_repo FROM tool_calls WHERE tool_name = 'Bash'") == [(False,)]
+
+
+def test_listed_sibling_worktree_is_mapped(repo, cc, tmp_path):
+    # Recorded on this machine, so git's worktree list names the sibling by the recorded path.
+    wt = f"{repo}-feature"
+    git(repo, "worktree", "add", "-q", "-b", "feature", wt)
+    t = Transcript(sid(1), wt)
+    t.prompt("work in the worktree")
+    t.tool("Edit", {"file_path": f"{wt}/src/total.py", "old_string": "1", "new_string": "2"}, "ok")
+    t.tool("Bash", {"command": "pytest"}, "ok", tool_use_result=bash_result("ok"))
+    t.write(cc)
+    con = load(repo, cc, tmp_path, root=str(repo))
+    assert rows(con, "SELECT session_id FROM sessions") == [(sid(1),)]
+    assert rows(con, "SELECT rel_path FROM file_touches") == [("src/total.py",)]
+    assert rows(con, "SELECT in_repo FROM tool_calls WHERE tool_name = 'Bash'") == [(True,)]
+
+
+def test_malformed_records_are_skipped_and_counted(repo, cc, tmp_path, capsys):
+    t = Transcript(sid(1), ROOT)
+    good = t.prompt("a good prompt")
+    t.prompt("a prompt at a bad time")
+    t.records[-1]["timestamp"] = "soon"
+    t.prompt("a prompt without a uuid")
+    del t.records[-1]["uuid"]
+    tid = t.tool("Read", {"file_path": f"{ROOT}/app.py"}, "x", tool_use_result=read_result(f"{ROOT}/app.py"))
+    t.assistant([tool_use_block("unused", "Read", {"file_path": f"{ROOT}/src/total.py"})])
+    del t.records[-1]["message"]["content"][0]["id"]
+    sub = t.spawn_agent("a6666666666666666")
+    sub.assistant([text_block("sub working")])
+    path = t.write(cc)
+    with open(path, "a") as fh:
+        fh.write('{"type": "user", "trunc\n')
+    (path.with_suffix("") / "subagents" / "agent-a6666666666666666.meta.json").write_text('{"agentType": "gen')
+    capsys.readouterr()
+    con = load(repo, cc, tmp_path)
+
+    assert rows(con, "SELECT run_id, prompt FROM agent_runs") == [(good, "a good prompt")]
+    assert rows(con, "SELECT id FROM tool_calls WHERE tool_name = 'Read'") == [(tid,)]
+    assert rows(con, "SELECT rel_path FROM file_touches") == [("app.py",)]
+    # Without its meta file the subagent still attaches, through the Agent result's agentId.
+    assert rows(con, "SELECT agent_id, run_id, attach_method FROM agents") == [
+        ("a6666666666666666", good, "toolUseResult.agentId")]
+    assert rows(con, "SELECT count(*) FROM agent_traces WHERE agent_id IS NOT NULL") == [(1,)]
+    err = capsys.readouterr().err
+    assert err == "echtpy: skipped 5 malformed line(s) in 2 transcript file(s)\n"
 
 
 def test_rel_path_mapping(repo, cc, tmp_path):
@@ -358,6 +439,7 @@ def test_loading_twice_gives_identical_rows(repo, cc, tmp_path):
     w = Transcript(sid(2), "/home/dev/app-wt")
     w.prompt("in a worktree")
     w.tool("Edit", {"file_path": "/home/dev/app-wt/app.py", "old_string": "a", "new_string": "b"}, "ok")
+    w.bash_commit("git commit -am 'first'", head_sha(repo)[:7], "first")  # proves the sibling a checkout
     w.write(cc)
     first = load(repo, cc, tmp_path, "one")
     second = load(repo, cc, tmp_path, "two")

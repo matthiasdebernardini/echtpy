@@ -64,7 +64,7 @@ Three tiers. Each one is rebuilt from the one before it, so deleting the tables 
 | Tables | One Parquet file per table, read with DuckDB | `.echtpy/tables/` in the project |
 | Links | One Relate graph file | `.echtpy/links.rl` |
 
-`echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.4 s. It builds new files aside and renames them over the old ones, so a reader never sees a half-written file. The files are renamed one after another: a reader that opens the store in that instant can see tables of the new build beside tables of the old one, and the next read is whole.
+`echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.4 s. On a real private project (361 sessions, 50,408 tool calls, 276 commits) it takes 7.6 s. It builds new files aside and renames them over the old ones, so a reader never sees a half-written file. The files are renamed one after another: a reader that opens the store in that instant can see tables of the new build beside tables of the old one, and the next read is whole.
 
 **Inside a run the data is tables.** One row per prompt (`agent_runs`), per model message (`agent_traces`), per model request (`api_calls`), per tool call (`tool_calls`) and per file a tool call read or changed (`file_touches`). Git gives `commits` and `commit_files`. The app's error log gives `errors`. Meeting transcripts and the tasks made from them give `meetings`, `segments`, `tasks` and `task_refs`.
 
@@ -169,7 +169,7 @@ Error err_00000000f1  KeyError: 'JPY'  2026-12-09 10:30 UTC
 A **single-file store**, opened in embedded mode through the `relate-db` Python package: `.echtpy/links.rl`. The committed one for the demo is `demo/.echtpy/links.rl` (40 KB).
 
 - **One file to ship.** A project's whole linked history is one file that a judge, a colleague or an agent can open with `relate query --database ... --read-only`. No server to start.
-- **Rebuilt and swapped, never updated in place.** Relate allows no reader beside a writer on a single file. A full rebuild of the links is fast (0.15 s for 4,126 nodes in a spike on a real project), so ingest writes a new file aside and renames it over the old one. Readers always open read-only.
+- **Rebuilt and swapped, never updated in place.** Relate allows no reader beside a writer on a single file. A full rebuild of the links is fast (0.37 s for 4,267 nodes and 12,664 relationships on the real project above), so ingest writes a new file aside and renames it over the old one. Readers always open read-only.
 - **Persistent.** The file is committed for the demo, and `echtpy demo ingest` rebuilds it from the raw files beside it.
 
 The tables are Parquet files and not one DuckDB file for the same kind of reason. DuckDB 2.0 refuses a reader while a writer has the file open. Parquet files have no such lock, so several agents can read while ingest runs.
@@ -320,7 +320,9 @@ On the committed demo the gate reads 68 files: 1,039 lines of text, 8,393 Parque
 Said plainly, because they decide whether this is useful to you.
 
 - **The case for the graph is not speed or reach.** On `why`, SQL over the tables gives the same answers as Cypher over the graph (`--sql` shows it, and `tests/test_why_parity.py` checks it), in about the same time. Three deeper walks were measured on a real project before building and none held up: the subagent tree is one level deep for 96% of subagents, sessions linked through shared files are unrelated past one step, and 92 to 97% of lines have no earlier version to walk back to. The case for the graph is the path as the answer, one file to ship, and a query that reads like the question.
-- **Not every commit is tied to a session.** In a spike on a real project, 208 of 224 commits (92.9%) were tied to exactly one session. The rest stay untied.
+- **Not every commit is tied to a session.** On the real private project above, 227 commits were made since its first recorded session, and 212 of them (93.4%) are tied to exactly one session: 116 by rule 1, 86 by rule 2 and 10 by rule 3. The rest stay untied.
+- **A directory beside the repo is a checkout of it only on evidence.** Git lists it as a worktree, or a session committed there and git printed a commit of this repo. A worktree that was removed and never committed in is not recognised, and its sessions are left out.
+- **Lines that cannot be read are skipped, not repaired.** Ingest prints how many transcript lines it skipped. A session that is being written while ingest runs can show one, and the next ingest reads it.
 - **The exact edit is best effort.** Files written by shell commands have no exact edit.
 - **A commit that was amended or rebased away loses its session.** If the commit that wrote a failing line is rewritten after the error, `why error` says that the commit is no longer in the history and names no session.
 - **Code that was never committed cannot be blamed.** If the failing file was new and not yet added when the app ran, `why` says so and names no commit. The hook's "uncommitted changes" flag does not count new files.

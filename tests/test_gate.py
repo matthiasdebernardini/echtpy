@@ -356,7 +356,7 @@ def test_credential_format_bearer(tmp_path):
 def test_a_finding_never_shows_a_character_of_a_password(tmp_path, password):
     # Any prefix of a short password is the whole password.
     f = tmp_path / "notes.txt"
-    f.write_text(f"DATABASE_URL=postgres://app:{password}@db.example.com/shop\n")
+    f.write_text("DATABASE_URL=postgres://app:" + password + "@db.example.com/shop\n")
     report = scan(f)
     assert_found(report, "secret", f, password, password[:4])
     assert [x.shown for x in report.findings] == [f"url-password, {len(password)} characters"]

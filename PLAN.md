@@ -102,6 +102,8 @@ Four spikes ran on a real private project: 328 sessions, 275 commits. Code and r
 | SQL against Cypher on `why` | Same answers on 30 of 30. 3.5 ms against 4.0 ms |
 | Agent loop | 177 lines, 5 tests pass with no key |
 
+The tool as built, on the same project on 2026-12-03: 361 sessions and 276 commits ingested in 7.6 s. Of the 227 commits made since the first recorded session, 212 are tied to exactly one session (93.4%). The rule is stricter than the spike's: a commit must also be authored inside the call, so a rebase or an amend no longer ties it. The links file holds 4,267 nodes and 12,664 relationships, is built in 0.37 s and takes 1.2 MB.
+
 ### The rule that ties a commit to a session
 
 1. The short hash printed in the result of a shell call whose command contains `git commit` (111 commits, 49.6%).

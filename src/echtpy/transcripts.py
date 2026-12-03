@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -125,15 +126,89 @@ def estimate_cost(model: str | None, inp: int, cc5: int, cc1h: int, cr: int, out
 
 
 def read_jsonl(path: Path):
-    """Yield (line number, record) for every line that parses."""
+    """Yield (line number, record) for every line that is not blank; the record is None
+    when the line is not a JSON object."""
     with open(path, errors="replace") as fh:
         for n, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
             try:
                 r = json.loads(line)
             except json.JSONDecodeError:
-                continue
-            if isinstance(r, dict):
-                yield n, r
+                r = None
+            yield n, r if isinstance(r, dict) else None
+
+
+# Fields the loader keys on or writes to VARCHAR columns: absent, null or a string.
+RECORD_STRINGS = ("uuid", "parentUuid", "sessionId", "cwd", "timestamp", "gitBranch", "version", "entrypoint",
+                  "requestId")
+MESSAGE_STRINGS = ("id", "model", "stop_reason")
+
+
+def _strings(d: dict, keys: tuple[str, ...]) -> None:
+    for k in keys:
+        if not isinstance(d.get(k), (str, type(None))):
+            raise TypeError(k)
+
+
+def check(r: dict) -> None:
+    """Raise KeyError, ValueError, TypeError or AttributeError when a record lacks a field the
+    loader needs or holds one of the wrong type, so it is skipped before any of it is kept."""
+    _strings(r, RECORD_STRINGS)
+    ts(r.get("timestamp"))
+    m = r.get("message")
+    if r.get("type") not in ("user", "assistant") or not isinstance(m, dict):
+        return
+    if not isinstance(r["uuid"], str) or ts(r["timestamp"]) is None:
+        raise ValueError("uuid or timestamp")
+    _strings(m, MESSAGE_STRINGS)
+    content = m.get("content")
+    if not isinstance(content, (str, list, type(None))):
+        raise TypeError("content")
+    for b in content if isinstance(content, list) else ():
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "tool_use" and not (isinstance(b["id"], str) and isinstance(b.get("input") or {}, dict)):
+            raise TypeError("tool_use")
+        if b.get("type") == "tool_result" and not isinstance(b["tool_use_id"], str):
+            raise TypeError("tool_result")
+    u = m.get("usage") or {}
+    nums = [u.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+                               "output_tokens")]
+    nums.append((u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens"))
+    if not all(isinstance(v, (int, type(None))) for v in nums):
+        raise TypeError("usage")
+    tur = r.get("toolUseResult")
+    if isinstance(tur, dict):
+        _strings(tur, ("agentId", "transcriptDir", "runId"))
+
+
+def readable(r: dict | None) -> bool:
+    """Whether a line from read_jsonl is a record the loader can use."""
+    if r is None:
+        return False
+    try:
+        check(r)
+    except (KeyError, ValueError, TypeError, AttributeError):  # the record's own shape
+        return False
+    return True
+
+
+def read_meta(path: Path) -> dict | None:
+    """An agent's .meta.json: {} when there is none, None when it cannot be read."""
+    if not path.exists():
+        return {}
+    try:
+        meta = json.loads(path.read_text())
+    except ValueError:  # bad JSON or bad UTF-8
+        return None
+    if not isinstance(meta, dict) or not isinstance(meta.get("spawnDepth"), (int, type(None))):
+        return None
+    try:
+        _strings(meta, ("toolUseId", "parentAgentId", "agentType", "model"))
+    except TypeError:
+        return None
+    return meta
 
 
 def _git(repo: Path, *args: str) -> list[str]:
@@ -188,7 +263,8 @@ class PathMap:
         return p == self.root or p.startswith(self.root + "/")
 
     def sibling(self, p: str) -> str | None:
-        """The sibling directory p lies in, named like the repo plus a suffix (a worktree), or None."""
+        """The sibling directory p lies in, named like the repo plus a suffix, or None.
+        Such a directory may be a worktree of the repo or a separate project."""
         if not p.startswith(self.parent + "/"):
             return None
         first = p[len(self.parent) + 1:].split("/", 1)[0]
@@ -196,13 +272,23 @@ class PathMap:
             return f"{self.parent}/{first}"
         return None
 
-    def rel_path(self, path: str | None, cwd: str | None) -> str | None:
+    def checkout(self, p: str, proven: set[str]) -> str | None:
+        """The sibling directory p lies in when there is evidence it is a checkout of this
+        repo: git lists it, or a directory inside it, as a worktree, or it is in proven, the
+        siblings where the session's own git commit printed a commit of this repo."""
+        sib = self.sibling(p)
+        if sib is not None and (sib in proven or any(w == sib or w.startswith(sib + "/")
+                                                     for w in self.index.worktrees())):
+            return sib
+        return None
+
+    def rel_path(self, path: str | None, cwd: str | None, proven: set[str]) -> str | None:
         if not path:
             return None
         p = self.normalise(path, cwd)
         if p.startswith(self.root + "/"):
             return p[len(self.root) + 1:]
-        sib = self.sibling(p)
+        sib = self.checkout(p, proven)
         if sib is None or p == sib:
             return None
         rest = p[len(sib) + 1:]
@@ -281,10 +367,9 @@ def candidates(project: Project, paths: PathMap) -> list[tuple[Path, str | None]
 class Session:
     """The rows of one session file and its agent files."""
 
-    def __init__(self, project: Project, paths: PathMap, seen: set[str], origin: str | None = None):
+    def __init__(self, project: Project, paths: PathMap, seen: set[str]):
         self.project = project
         self.paths = paths
-        self.origin = origin      # where the session started when that is outside recorded_root
         self.seen = seen          # uuids kept by earlier sessions
         self.new: set[str] = set()
         self.sessions: dict[str, dict] = {}
@@ -299,13 +384,21 @@ class Session:
         self.workflow_run: dict[str, str] = {}  # workflow folder name or runId -> run_id
         self.run_starts: list[tuple[datetime, str]] = []
         self.ts_by_uuid: dict[str, str] = {}
+        self.proven: set[str] = set()           # sibling directories proven checkouts by a commit
+        self.skipped: dict[str, int] = {}       # source file -> malformed lines skipped
 
     def source(self, path: Path) -> str:
         return path.relative_to(self.project.transcripts).as_posix()
 
+    def skip(self, src: str) -> None:
+        self.skipped[src] = self.skipped.get(src, 0) + 1
+
     def records(self, path: Path, run_of, agent_id: str | None) -> None:
         src = self.source(path)
         for line, r in read_jsonl(path):
+            if not readable(r):
+                self.skip(src)
+                continue
             t = r.get("type")
             stamp = r.get("timestamp")
             if r.get("uuid") and stamp:
@@ -430,7 +523,8 @@ class Session:
 
     def agent(self, path: Path, meta: dict, workflow_dir: str | None) -> None:
         agent_id = path.name[len("agent-"):-len(".jsonl")]
-        first = next((r for _, r in read_jsonl(path) if r.get("sessionId") and r.get("timestamp")), None)
+        first = next((r for _, r in read_jsonl(path)
+                      if readable(r) and r.get("sessionId") and r.get("timestamp")), None)
         if first is None:
             return
         if meta.get("toolUseId") in self.spawn:
@@ -460,7 +554,10 @@ class Session:
         folder = path.with_suffix("") / "subagents"
         for p in folder.rglob("agent-*.jsonl"):
             meta_path = p.with_name(p.name[:-len(".jsonl")] + ".meta.json")
-            meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+            meta = read_meta(meta_path)
+            if meta is None:  # unreadable: the agent is attached without it
+                self.skip(self.source(meta_path))
+                meta = {}
             parts = p.relative_to(folder).parts
             wf = parts[1] if parts[0] == "workflows" and len(parts) > 2 else None
             subs.append((meta.get("spawnDepth") or 0, str(p), p, meta, wf))
@@ -469,7 +566,7 @@ class Session:
             self.agent(p, meta, wf)
 
     def rows(self) -> dict[str, list[dict]]:
-        traces, apis, tcalls, touches = [], [], [], []
+        traces, apis, touches = [], [], []
         for a in self.msgs.values():
             u = a["usage"]
             cc = u.get("cache_creation_input_tokens", 0)
@@ -499,9 +596,12 @@ class Session:
                 output_tokens=u.get("output_tokens"), estimated_cost_usd=usd,
                 price_source=PRICE_SOURCE if usd is not None else None, error=a["error"],
                 session_id=a["session_id"], agent_id=a["agent_id"], records=a["records"]))
-        for t in self.tools.values():
-            tcalls.append(self.tool_row(t))
-            touch = self.touch_row(t, tcalls[-1])
+        tcalls = [self.tool_row(t) for t in self.tools.values()]
+        # A commit can come late in a session, so sibling checkouts are known only now.
+        self.proven = self.proven_checkouts(tcalls)
+        for t, call in zip(self.tools.values(), tcalls):
+            call["in_repo"] = self.in_repo(call["cwd"])
+            touch = self.touch_row(t, call)
             if touch:
                 touches.append(touch)
         sessions = list(self.sessions.values())
@@ -510,24 +610,32 @@ class Session:
                     agents=list(self.agents.values()), agent_traces=traces, api_calls=apis,
                     tool_calls=tcalls, file_touches=touches)
 
+    def proven_checkouts(self, calls: list[dict]) -> set[str]:
+        """Sibling directories where a git commit call of this session printed a commit of
+        this repo: checkouts of it, even when git no longer lists them as worktrees."""
+        index, found = self.paths.index, set()
+        for c in calls:
+            if c["cwd"] and any(index.has_commit(h) for h in c["commit_hashes"] or ()):
+                sib = self.paths.sibling(self.paths.normalise(c["cwd"], None))
+                if sib is not None:
+                    found.add(sib)
+        return found
+
     def in_repo(self, cwd: str | None) -> bool:
-        """Whether a call ran inside the repo or a worktree of it. A sibling directory counts
-        only when git lists it as a worktree or the session itself started there."""
+        """Whether a call ran inside the repo or a checkout of it beside it (see PathMap.checkout)."""
         if not cwd:
             return False
         p = self.paths.normalise(cwd, None)
-        if self.paths.inside(p):
-            return True
-        sib = self.paths.sibling(p)
-        return sib is not None and (sib == self.origin or sib in self.paths.index.worktrees())
+        return self.paths.inside(p) or self.paths.checkout(p, self.proven) is not None
 
     def tool_row(self, t: dict) -> dict:
+        """The tool_calls row, without in_repo, which rows() sets once the session's checkouts are known."""
         command = t["input"].get("command") if t["tool_name"] == "Bash" else None
         is_commit = isinstance(command, str) and "git commit" in command
         row = dict(id=t["id"], run_id=t["run_id"], tool_name=t["tool_name"], tool_call_id=t["id"],
                    tool_input=json.dumps(t["input"]), started_at=ts(t["started_at"]),
                    message_id=t["message_id"], session_id=t["session_id"], agent_id=t["agent_id"],
-                   cwd=t["cwd"], in_repo=self.in_repo(t["cwd"]), is_git_commit=is_commit,
+                   cwd=t["cwd"], is_git_commit=is_commit,
                    commit_hashes=[] if is_commit else None,
                    source_file=t["source_file"], source_line=t["source_line"], has_result=False)
         res = self.results.get(t["id"])
@@ -559,16 +667,18 @@ class Session:
             return None
         res = self.results.get(t["id"])
         tur = res[2] if res else None
-        return dict(tool_call_id=t["id"], file_path=path, rel_path=self.paths.rel_path(path, t["cwd"]),
-                    kind=kind, write_type=tur.get("type") if tur and kind == "write" else None,
+        return dict(tool_call_id=t["id"], file_path=path,
+                    rel_path=self.paths.rel_path(path, t["cwd"], self.proven), kind=kind,
+                    write_type=tur.get("type") if tur and kind == "write" else None,
                     run_id=t["run_id"], session_id=t["session_id"], agent_id=t["agent_id"],
                     started_at=call["started_at"], success=call.get("success"))
 
     def belongs(self, origin: str, rows: dict[str, list[dict]]) -> bool:
         """Whether a session started outside recorded_root worked on this repo, not a neighbour
-        or other work that only passed through it."""
+        or other work that only passed through it. A sibling directory named like the repo is
+        evidence only as a checkout (PathMap.checkout); a file name it shares with the repo is not."""
         index = self.paths.index
-        if origin in index.worktrees():
+        if origin in index.worktrees() or self.paths.checkout(origin, self.proven) is not None:
             return True
         if any(t["rel_path"] is not None for t in rows["file_touches"]):
             return True
@@ -580,7 +690,8 @@ def load(con: duckdb.DuckDBPyConnection, project: Project) -> None:
 
     Streams one session file at a time, together with its subagent files, and
     flushes its rows with store.upsert, so memory stays bounded. Run-level and
-    session-level numbers are left to ingest's SQL step.
+    session-level numbers are left to ingest's SQL step. A malformed line or meta file
+    is skipped, and the count of them is reported in one line on stderr.
     """
     if not project.transcripts.is_dir():
         return
@@ -591,13 +702,15 @@ def load(con: duckdb.DuckDBPyConnection, project: Project) -> None:
     # as INSERT OR REPLACE would, and no batch holds a key twice.
     pending: dict[str, dict[tuple, dict]] = {t: {} for t in TABLES}
     held = 0
+    skipped: dict[str, int] = {}
     for path, origin in candidates(project, paths):
-        s = Session(project, paths, seen, origin)
+        s = Session(project, paths, seen)
         s.load(path)
         rows = s.rows()
         if origin is not None and not s.belongs(origin, rows):
             continue
         seen |= s.new
+        skipped.update(s.skipped)
         for table, batch in rows.items():
             key = schema.key(table)
             for r in batch:
@@ -607,6 +720,9 @@ def load(con: duckdb.DuckDBPyConnection, project: Project) -> None:
             flush(con, pending)
             held = 0
     flush(con, pending)
+    if skipped:
+        print(f"echtpy: skipped {sum(skipped.values())} malformed line(s) in {len(skipped)} transcript file(s)",
+              file=sys.stderr)
 
 
 def flush(con: duckdb.DuckDBPyConnection, pending: dict[str, dict[tuple, dict]]) -> None:
