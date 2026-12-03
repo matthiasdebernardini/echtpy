@@ -14,6 +14,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import duckdb
@@ -29,6 +30,8 @@ MAX_FILES = 5
 MAX_HITS = 5
 MAX_COMMITS = 5  # commits shown under a prompt hit
 SHOWN = 100      # characters of a prompt shown on one line
+MAX_HISTORY = 25 # versions of a line why --history follows
+SIMILAR = 0.5    # how alike (difflib ratio) a replaced line must be to count as an earlier version
 
 # One commit, the session that made it, that session's human prompts up to the commit,
 # the sessions it continues, the files the commit changed, and the session's edits to $path.
@@ -385,6 +388,88 @@ def line_at(project: Project, sha: str, path: str, line: int) -> str | None:
     return lines[line - 1] if out.returncode == 0 and 1 <= line <= len(lines) else None
 
 
+# ---- the history of a line --------------------------------------------------------------
+
+def _blame_at(project: Project, rev: str | None, path: str, line: int) -> dict:
+    """Who wrote path:line at rev (the working tree when None): the commit (None if not committed),
+    the line's number and path in that commit's version, and its text."""
+    out = _git(project, "blame", "--porcelain", "-L", f"{line},{line}", *([rev] if rev else []), "--", path)
+    if out.returncode != 0:
+        raise UserError(f"git blame failed on {path}:{line}: {out.stderr.strip()}")
+    head, *rest = out.stdout.splitlines()
+    h, number = head.split()[:2]
+    found = next((x[len("filename "):] for x in rest if x.startswith("filename ")), path)
+    text = next(x[1:] for x in rest if x.startswith("\t"))
+    return {"hash": None if h == UNCOMMITTED else h, "number": int(number), "path": found, "text": text}
+
+
+def _hunks(project: Project, commit_hash: str, path: str) -> tuple[str | None, list[dict]]:
+    """The path path had in the commit's parent (None when the commit added it), and the
+    commit's hunks in that file: {"old", "new", "removed": [text], "added": [text]}."""
+    out = _git(project, "-c", "core.quotePath=false", "diff-tree", "-p", "-U0", "-M", "--no-color", "--root",
+               commit_hash)
+    old, hunks, ours, header = None, [], False, False
+    for x in out.stdout.splitlines():
+        if x.startswith("diff --git "):
+            if ours:
+                break
+            old, hunks, header = None, [], True
+        elif header and x.startswith("--- "):
+            old = None if x == "--- /dev/null" else x[len("--- a/"):].rstrip("\t")
+        elif header and x.startswith("+++ "):
+            ours = x[len("+++ b/"):].rstrip("\t") == path
+        elif x.startswith("@@ "):
+            header = False
+            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", x)
+            hunks.append({"old": int(m.group(1)), "new": int(m.group(2)), "removed": [], "added": []})
+        elif ours and not header and x[:1] in ("-", "+"):
+            hunks[-1]["removed" if x[0] == "-" else "added"].append(x[1:])
+    return (old, hunks) if ours else (None, [])
+
+
+def _earlier(text: str, removed: list[str], added: list[str], offset: int) -> int | None:
+    """Which removed line is the earlier version of the added line at offset, or None.
+
+    A hunk that swapped one line for one line swapped that line. Otherwise the most similar
+    removed line, the same offset on a tie, if it is at least SIMILAR alike.
+    """
+    if len(removed) == 1 and len(added) == 1:
+        return 0
+    scores = [SequenceMatcher(None, text.strip(), r.strip()).ratio() for r in removed]
+    best = max(scores)
+    if best < SIMILAR:
+        return None
+    return offset if offset < len(scores) and scores[offset] == best else scores.index(best)
+
+
+def walk_history(project: Project, path: str, line: int) -> tuple[list[dict], str]:
+    """The versions of path:line, newest first, each {"hash", "number", "path", "text"} as in the
+    commit that wrote it, and how the walk ended: "uncommitted" (no versions), "new" (the oldest
+    commit replaced nothing), "unlike" (it replaced lines, none like this one), "merge" (the
+    oldest is a merge commit), "lost" (the line is not in the commit's diff) or "cap"."""
+    v = _blame_at(project, None, path, line)
+    if v["hash"] is None:
+        return [], "uncommitted"
+    versions = [v]
+    while True:
+        parents = _git(project, "rev-list", "--parents", "-n", "1", v["hash"]).stdout.split()[1:]
+        if len(parents) > 1:
+            return versions, "merge"
+        old, hunks = _hunks(project, v["hash"], v["path"])
+        hunk = next((h for h in hunks if h["new"] <= v["number"] < h["new"] + len(h["added"])), None)
+        if hunk is None:
+            return versions, "lost"
+        if not hunk["removed"]:
+            return versions, "new"
+        i = _earlier(v["text"], hunk["removed"], hunk["added"], v["number"] - hunk["new"])
+        if i is None:
+            return versions, "unlike"
+        if len(versions) == MAX_HISTORY:
+            return versions, "cap"
+        v = _blame_at(project, parents[0], old, hunk["old"] + i)
+        versions.append(v)
+
+
 def _utc(ms: int) -> datetime:
     return datetime.fromtimestamp(ms / 1000, UTC)
 
@@ -548,14 +633,33 @@ def _open(project: Project, engine: str) -> Sources:
     return Sources(project=project, engine=engine, con=con, g=g)
 
 
-def answer(project: Project, target: str, engine: str = "cypher") -> dict:
-    """The whole answer for target as a plain dict; "queries" holds the engine's queries."""
+def history_answer(src: Sources, path: str, line: int) -> dict:
+    """The answer's "history" (every version of the line, newest first, with the commit, session
+    and prompts behind it) and "history_end" (how the walk ended, as walk_history says)."""
+    versions, end = walk_history(src.project, path, line)
+    history = []
+    for v in versions:
+        facts = FACTS[src.engine](src, v["hash"], v["path"])
+        if facts["commit"] is None:
+            raise UserError(f"commit {v['hash'][:7]} is not in the store; run echtpy ingest")
+        history.append({"path": v["path"], "number": v["number"], "text": v["text"]} | _commit_part(src, facts))
+    return {"history": history, "history_end": end}
+
+
+def answer(project: Project, target: str, engine: str = "cypher", history: bool = False) -> dict:
+    """The whole answer for target as a plain dict; "queries" holds the engine's queries.
+
+    With history, a line's answer also holds the line's earlier versions (history_answer).
+    """
     start = time.perf_counter()
     if not (project.tables / "commits.parquet").is_file():
         raise UserError(f"no store at {project.store} yet; run echtpy ingest first")
     if engine == "cypher" and not project.links.is_file():
         raise UserError(f"no links file at {project.links}; run echtpy ingest, or answer from the tables with --sql")
     t = resolve(project, target)
+    if history and t["kind"] != "line":
+        raise UserError(f"--history needs a file:line target; {target} is {'an' if t['kind'] == 'error' else 'a'} "
+                        f"{t['kind']}")
     src = _open(project, engine)
     try:
         blame_ms = 0.0
@@ -584,6 +688,8 @@ def answer(project: Project, target: str, engine: str = "cypher") -> dict:
                 out |= _commit_part(src, facts)
                 if t["kind"] == "line" and facts["made"]:
                     out["exact_edit"] = exact_edit(src, out["line"]["text"], facts["edited"], facts["commit"]["ms"])
+            if history:
+                out |= history_answer(src, path, t["line"])
         out["ms"] = {"blame": round(blame_ms, 3), "query": round(src.query_ms, 3),
                      "total": round((time.perf_counter() - start) * 1000, 3)}
         out["queries"] = src.queries
@@ -735,8 +841,36 @@ def _render_error(a: dict) -> str:
     return "\n".join(out)
 
 
+def _render_history(a: dict) -> str:
+    line, versions = a["line"], a["history"]
+    head = f"Line {line['number']} of {line['path']}"
+    if not versions:
+        return f"{head}: not committed yet, so it has no earlier version"
+    n = len(versions) - 1
+    out = [f"{head}: {n or 'no'} earlier version{'' if n == 1 else 's'}"]
+    ids = []
+    for i, v in enumerate(versions):
+        moved = f"  (in {v['path']})" if v["path"] != line["path"] else ""
+        out.append(f"  {'was' if i else 'now'}  {_one_line(v['text'])}{moved}")
+        walk, _, v_ids = _commit_lines(v | {"exact_edit": None}, "  <- ")
+        out += walk
+        ids.append(v_ids)
+    short = versions[-1]["commit"]["short"]
+    out.append("  " + {
+        "new": f"new in {short}: it replaced nothing",
+        "unlike": f"new in {short}: none of the lines it replaced is like it",
+        "merge": f"{short} is a merge commit: the history stops here",
+        "lost": f"the line is not in {short}'s changes: the history stops here",
+        "cap": f"stopped after {len(versions)} versions; older versions are not followed",
+    }[a["history_end"]])
+    out.append("ids: " + "; ".join(ids))
+    return "\n".join(out)
+
+
 def render(a: dict) -> str:
     """The answer as the lines a person reads."""
+    if "history" in a:
+        return _render_history(a)
     if a["kind"] == "text":
         return _render_text(a)
     if a["kind"] == "error":

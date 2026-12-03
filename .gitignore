@@ -21,3 +21,6 @@ fnox.local.toml
 
 # The model key for local runs. Never committed.
 .env
+
+# Claude Code's own working files for this repo, such as agent worktrees.
+/.claude/

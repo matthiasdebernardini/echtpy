@@ -28,6 +28,8 @@ def parser() -> argparse.ArgumentParser:
     w.add_argument("--json", action="store_true", help="print the whole answer as one JSON object")
     w.add_argument("--sql", action="store_true", help="answer from the Parquet tables alone, without the links file")
     w.add_argument("--show-query", action="store_true", help="print the queries and parameters behind the answer")
+    w.add_argument("--history", action="store_true",
+                   help="for file:line, also walk the line's earlier versions and the prompts behind each")
     a = sub.add_parser("ask", help="answer a question about the project's history with a model and read-only tools")
     a.add_argument("question", help="the question, in quotes")
     a.add_argument("--toolset", choices=list(ask.TOOLSETS), default="graph-first",
@@ -118,7 +120,7 @@ def run(args: argparse.Namespace) -> None:
             print_summary(summary)
     elif args.command == "why":
         try:
-            answer = why.answer(proj, args.target, "sql" if args.sql else "cypher")
+            answer = why.answer(proj, args.target, "sql" if args.sql else "cypher", history=args.history)
         except why.UserError as e:
             print(f"echtpy: {e}", file=sys.stderr)
             raise SystemExit(2)

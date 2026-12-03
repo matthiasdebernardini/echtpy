@@ -36,11 +36,14 @@ More to try, all without a key:
 uv run echtpy demo why tally/invoice.py:61       # from a line of code
 uv run echtpy demo why 29a49a6                   # from a commit
 uv run echtpy demo why "never guess"             # from a phrase in a prompt or a commit
+uv run echtpy demo why tally/invoice.py:86 --history   # the earlier versions of a line, and who asked for each
 uv run echtpy demo why error --show-query        # the queries behind the answer, ready to paste
 uv run echtpy demo why error --sql               # the same answer from the tables alone
 uv run echtpy demo eval                          # the recorded model evaluation, graded and replayed
 uv run echtpy demo ingest                        # rebuild the store from the raw files
 ```
+
+After `demo ingest`, git shows `demo/.echtpy/links.rl` as changed: a rebuilt Relate file has other bytes and the same graph. Every Parquet file comes out byte for byte the same.
 
 The store is there to be inspected. With the Relate and DuckDB command lines (`mise install` gets the pinned versions):
 
@@ -61,7 +64,7 @@ Three tiers. Each one is rebuilt from the one before it, so deleting the tables 
 | Tables | One Parquet file per table, read with DuckDB | `.echtpy/tables/` in the project |
 | Links | One Relate graph file | `.echtpy/links.rl` |
 
-`echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.15 s. It builds new files aside and renames them over the old ones, so a reader never sees a half-written store.
+`echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.4 s. It builds new files aside and renames them over the old ones, so a reader never sees a half-written store.
 
 **Inside a run the data is tables.** One row per prompt (`agent_runs`), per model message (`agent_traces`), per model request (`api_calls`), per tool call (`tool_calls`) and per file a tool call read or changed (`file_touches`). Git gives `commits` and `commit_files`. The app's error log gives `errors`.
 
@@ -104,6 +107,26 @@ The commit, the session, and the prompts in that session up to the commit. The e
 
 The reason: a shell command does not say which files it writes. An agent that changes a file with `sed -i` or `cat >` leaves no record that names the file. So `echtpy init` asks the agent to use its edit tools. In a first recording of the demo, made before that line was added to `init`, the agent used only the shell, and every exact edit was `not found`.
 
+### The history of a line
+
+`why <file:line> --history` walks back through the earlier versions of one line. Each version comes with the commit that wrote it, the session that made the commit and the prompt behind it:
+
+```
+$ echtpy demo why tally/invoice.py:86 --history
+Line 86 of tally/invoice.py: 1 earlier version
+  now  writer.writerow([customer, currency, str(round_total(total, currency))])
+  <- Commit cdca595  "Round totals per currency from a DECIMALS table"  2026-12-03 02:57 UTC
+  <- Session 2053a070  2026-12-03, 1 prompt  (rule: commit_call_window)
+  <- Prompt 1 of 1  "Totals must be rounded per currency. We bill in USD and EUR, both with 2 decimals. Keep a table o..."
+  was  writer.writerow([customer, currency, f"{total:.2f}"])
+  <- Commit b4cd328  "Add --csv flag to print customer,currency,total lines"  2026-12-03 02:56 UTC
+  <- Session 20b8556b  2026-12-03, 2 prompts  (rule: commit_call_window)
+  <- Prompt 2 of 2  "Add a --csv flag that prints customer,currency,total lines instead of the table. Test it and commit."
+  new in b4cd328: it replaced nothing
+```
+
+Git does the walking: blame the line, read what the commit replaced, pick the replaced line most like it, blame that one, and repeat. The store gives each commit's session and prompt. The walk follows a rename, stops at a merge commit, stops when none of the replaced lines is at least half alike, and stops after 25 versions. Most lines have no earlier version at all: 92 to 97% of them on the real project measured before building.
+
 ## Which Relate store mode, and why
 
 A **single-file store**, opened in embedded mode through the `relate-db` Python package: `.echtpy/links.rl`. The committed one for the demo is `demo/.echtpy/links.rl` (36 KB).
@@ -119,7 +142,7 @@ The tables are Parquet files and not one DuckDB file for the same kind of reason
 | Command | What it does |
 |---|---|
 | `echtpy ingest` | Rebuilds tables and links for the current project. Safe to re-run |
-| `echtpy why <file:line \| commit \| error \| err_id \| "text">` | Prints the walk, with ids. No model. `--json`, `--sql`, `--show-query` |
+| `echtpy why <file:line \| commit \| error \| err_id \| "text">` | Prints the walk, with ids. No model. `--json`, `--sql`, `--show-query`, and `--history` for a line |
 | `echtpy init` | Adds a short block to the project's `CLAUDE.md` so the agent knows where the memory is, git-ignores the store, and copies the error hook |
 | `echtpy ask "<question>"` | A small model loop with read-only tools over the store. Needs `ANTHROPIC_API_KEY` |
 | `echtpy eval [questions.json]` | Grades the recorded runs of two toolsets and replays their queries. No key. `--live` runs them again |
