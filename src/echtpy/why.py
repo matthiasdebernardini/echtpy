@@ -757,11 +757,16 @@ def error_answer(src: Sources, target: str) -> tuple[dict, float]:
         raise UserError("no errors in the store" if target == "error" else f"no error {target} in the store")
     if target != "error" and e["matches"] > 1:
         raise UserError(f"error prefix {target} is ambiguous: it matches {e['matches']} errors")
-    (row,) = src.sql("SELECT frames FROM errors WHERE error_id = $id", {"id": e["id"]})
+    (row,) = src.sql("SELECT frames, blame_commit FROM errors WHERE error_id = $id", {"id": e["id"]})
     out = _empty({"kind": "error", "target": target}, src.engine)
     out["error"] = {"id": e["id"], "time": _iso(e["ms"]), "type": e["type"], "message": e["message"],
                     "sha": e["sha"], "dirty": e["dirty"], "file": e["file"], "line": e["line"],
                     "function": e["function"], "frames": json.loads(row["frames"])}
+    if e["blamed"] is None and row["blame_commit"]:
+        # Ingest blamed a commit that git log no longer lists: it was amended or rebased away
+        # after the error. The line was committed; only its commit is gone from the history.
+        out["error"]["blame_gone"] = row["blame_commit"]
+        return out, 0.0
     if e["blamed"] is None:
         # Git can know the version that ran and still blame nothing: the number points at a
         # blank line, past the end or into a file not committed there, so the failing line was
@@ -1034,7 +1039,10 @@ def _render_error(a: dict) -> str:
         version = f"version {e['sha'][:7]}, clean tree"
     out.append(f"{at}  ({version})")
     walk, tail, ids = _commit_lines(a, "  <- ") if a["commit"] else ([], [], "")
-    if a["line"] and not a["commit"]:
+    if e.get("blame_gone"):
+        walk = [f"  the line was committed in {e['blame_gone'][:7]}, which is no longer in the history (amended or "
+                "rebased since the error), so no session can be named"]
+    elif a["line"] and not a["commit"]:
         where = f"line {e['line']} of {e['file']} at {e['sha'][:7]}"
         exists = "does not exist" if a["line"]["text"] is None else None
         if not e["dirty"]:

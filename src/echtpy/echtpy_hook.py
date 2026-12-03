@@ -12,9 +12,9 @@ root of the repository; keep it there, since that is how it knows the repo. The 
 the root on sys.path: run the app from the root as "python -m package.module" (or a script at the
 root), or set PYTHONPATH to the root for an entry script in a subdirectory.
 """
-import datetime, json, os, subprocess, sys, threading, traceback
+import datetime, json, os, subprocess, sys, threading, time, traceback
 
-ROOT = os.path.dirname(os.path.realpath(__file__))
+ROOT, STARTED = os.path.dirname(os.path.realpath(__file__)), time.time()
 
 
 def _or(default, f, *a):
@@ -34,7 +34,9 @@ def _record(exc_type, exc, tb):
               & set(p := os.path.relpath(os.path.realpath(f.filename), ROOT).split(os.sep))]
     entry = {"id": "err_" + os.urandom(5).hex(), "type": exc_type.__name__, "message": _or("<exception str() failed>", str, exc),
              "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
-             "sha": _git("rev-parse", "--verify", "-q", "HEAD") or None,
+             # A file that changed (or went) after the app started is not the code that ran: the version on
+             # disk, the line and its text may all be newer. No version is logged then, so no commit is blamed.
+             "sha": None if any(_or(STARTED + 1, os.path.getmtime, os.path.join(ROOT, f["file"])) > STARTED for f in frames) else _git("rev-parse", "--verify", "-q", "HEAD") or None,
              "dirty": bool(_git("status", "--porcelain", "--untracked-files=no")), "frames": frames}
     os.makedirs(log := os.environ.get("ECHTPY_LOG") or os.path.join(ROOT, ".echtpy-log"), exist_ok=True)
     # Unbuffered append: the line goes out in one write, so two crashing processes cannot interleave.

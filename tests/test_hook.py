@@ -56,6 +56,11 @@ def main(mode):
     elif mode == "surrogate":
         import os
         raise ValueError("unknown currency " + os.fsdecode(b"\\xff"))
+    elif mode == "late":
+        import os, time
+        later = time.time() + 5  # as if the file were edited while the app runs
+        os.utime("tally/invoice.py", (later, later))
+        invoice.rate("JPY")
     else:
         invoice.rate("JPY")  # mark:run-main
 
@@ -190,6 +195,17 @@ def test_dirty_only_for_changes_to_tracked_files(app):
     assert clean["dirty"] is False and dirty["dirty"] is True
     assert clean["sha"] == dirty["sha"] == git(app, "rev-parse", "HEAD")
     assert clean["id"] != dirty["id"]
+
+
+def test_a_file_changed_while_the_app_ran_logs_no_version(app):
+    # The code that ran is the code loaded at the start: the version on disk now, the line and
+    # its text may all be newer, so the hook names no version and nothing can be blamed.
+    out = run(app, "late")
+    assert out.returncode == 1 and "KeyError" in out.stderr
+    [e] = errors_of(app)
+    assert e["sha"] is None and e["frames"][-1]["file"] == "tally/invoice.py"
+    line = (app / ".echtpy-log" / "errors.jsonl").read_text().splitlines()[0]
+    assert errors.parse(line, 1)  # the line still loads
 
 
 def test_outside_a_git_repo_sha_is_null(tmp_path):

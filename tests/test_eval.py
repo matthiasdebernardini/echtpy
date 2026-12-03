@@ -211,8 +211,11 @@ def test_replay_finds_the_same_result(fx, proj, capsys, tmp_path):
                  ("sql", "SELECT 1; SELECT 2"))
     ingest(fx, capsys)
     rep = eval_json(capsys, fx, questions_file(tmp_path, "q01"))
-    assert rep["replay"] == {"queries": 5, "same": 5}
-    assert [(r["replayed"], r["replay_same"]) for r in rep["runs"]] == [(3, 3), (2, 2)]
+    # Three of the five failed when recorded and fail the same way: counted, but never as rows.
+    assert rep["replay"] == {"queries": 5, "same": 5, "same_error": 3}
+    assert [(r["replayed"], r["replay_same"], r["replay_same_error"]) for r in rep["runs"]] == [(3, 3, 1), (2, 2, 2)]
+    assert evaluate.render(rep).splitlines()[-1] == \
+        "replayed 5 recorded queries against the store: 2 gave the same rows, 3 failed with the same error"
 
 
 def test_replay_of_the_step_before_the_last(fx, proj, capsys, tmp_path):
@@ -221,7 +224,7 @@ def test_replay_of_the_step_before_the_last(fx, proj, capsys, tmp_path):
     ask.run(proj, "q", script, toolset="log-only", question_id="q01", max_steps=2)
     assert script.requests[1]["messages"][-1]["content"][0]["content"].endswith(ask.LAST_STEP)
     ingest(fx, capsys)
-    assert eval_json(capsys, fx, questions_file(tmp_path, "q01"))["replay"] == {"queries": 1, "same": 1}
+    assert eval_json(capsys, fx, questions_file(tmp_path, "q01"))["replay"] == {"queries": 1, "same": 1, "same_error": 0}
 
 
 def test_replay_sees_a_changed_record(fx, proj, capsys, tmp_path):
@@ -230,7 +233,7 @@ def test_replay_sees_a_changed_record(fx, proj, capsys, tmp_path):
     path = Path(result["record"])
     path.write_text(path.read_text().replace('"output": "{\\"n\\": 5}"', '"output": "{\\"n\\": 6}"', 1))
     ingest(fx, capsys)
-    assert eval_json(capsys, fx, questions_file(tmp_path, "q01"))["replay"] == {"queries": 2, "same": 1}
+    assert eval_json(capsys, fx, questions_file(tmp_path, "q01"))["replay"] == {"queries": 2, "same": 1, "same_error": 0}
 
 
 def test_replay_sees_a_changed_store(fx, proj, capsys, tmp_path):
@@ -238,10 +241,10 @@ def test_replay_sees_a_changed_store(fx, proj, capsys, tmp_path):
                  ("sql", "SELECT count(*) AS n FROM commits"))
     ingest(fx, capsys)
     path = questions_file(tmp_path, "q01")
-    assert eval_json(capsys, fx, path)["replay"] == {"queries": 2, "same": 2}
+    assert eval_json(capsys, fx, path)["replay"] == {"queries": 2, "same": 2, "same_error": 0}
     fixture.add_errors(fx)
     ingest(fx, capsys)
-    assert eval_json(capsys, fx, path)["replay"] == {"queries": 2, "same": 1}
+    assert eval_json(capsys, fx, path)["replay"] == {"queries": 2, "same": 1, "same_error": 0}
 
 
 def test_replay_ignores_row_order(fx, proj, capsys, tmp_path):
@@ -305,7 +308,7 @@ def test_printed_table_and_json_agree(fx, capsys, tmp_path):
                 f"queries: {s['cypher_queries']} cypher, {s['sql_queries']} sql") in text
     for k, ts in rep["by_kind"].items():
         assert f"{k}: " + ", ".join(f"{t} {s['correct']} of {s['recorded']}" for t, s in ts.items()) in text
-    assert rep["replay"] == {"queries": 2, "same": 2}
+    assert rep["replay"] == {"queries": 2, "same": 2, "same_error": 0}
     assert set(rep) == {"runs", "by_toolset", "by_kind", "replay"}
 
 
@@ -463,7 +466,7 @@ def test_live_runs_every_question_on_both_toolsets(fx, capsys, monkeypatch):
     assert [(r["question_id"], r["toolset"]) for r in rep["runs"]] == [(q["id"], t) for q in QUESTIONS
                                                                          for t in TOOLSETS]
     assert all(r["recorded"] and r["correct"] and r["steps"] == 2 for r in rep["runs"])
-    assert rep["replay"] == {"queries": n, "same": n}
+    assert rep["replay"] == {"queries": n, "same": n, "same_error": 0}
     for t in TOOLSETS:
         s = rep["by_toolset"][t]
         assert (s["correct"], s["recorded"], s["tokens_in"], s["usd"]) == (len(QUESTIONS), len(QUESTIONS),

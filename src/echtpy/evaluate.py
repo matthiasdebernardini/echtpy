@@ -93,16 +93,20 @@ def _rows(text: str) -> list[str]:
     return sorted(text.splitlines())
 
 
-def _replay(tools: ask.Tools, calls: list[tuple]) -> int:
-    """How many of the recorded calls give the recorded rows again."""
-    same = 0
+def _replay(tools: ask.Tools, calls: list[tuple]) -> tuple[int, int]:
+    """How many of the recorded calls give the recorded result again, and how many of those are
+    a query that failed when recorded and fails with the same error now."""
+    same = same_error = 0
     for name, tool_input, output in calls:
+        failed = False
         try:
             text = tools.call(name, json.loads(tool_input))[0]
         except Exception as e:
-            text = f"{type(e).__name__}: {e}"  # as ask.run sends a failed call to the model
-        same += _rows(text) == _rows(output.removesuffix("\n\n" + ask.LAST_STEP))
-    return same
+            text, failed = f"{type(e).__name__}: {e}", True  # as ask.run sends a failed call to the model
+        if _rows(text) == _rows(output.removesuffix("\n\n" + ask.LAST_STEP)):
+            same += 1
+            same_error += failed
+    return same, same_error
 
 
 def _mean(xs: list) -> float | None:
@@ -136,7 +140,7 @@ def report(project: Project, questions: list[dict]) -> dict:
                         "SELECT tool_name, tool_input, output FROM ask_tool_calls WHERE run_id = ? AND "
                         "tool_name IN ('sql', 'cypher') ORDER BY iteration, started_at, id", [r["run_id"]]).fetchall()
                     with ask.Tools(project, toolset) as tools:
-                        same = _replay(tools, calls)
+                        same, same_error = _replay(tools, calls)
                     row |= {"run_id": r["run_id"], "status": r["status"],
                             "correct": grade(r["final_response"], truth, wrong),
                             "steps": r["total_iterations"], "tool_calls": r["tool_call_count"],
@@ -146,7 +150,7 @@ def report(project: Project, questions: list[dict]) -> dict:
                             "seconds": r["duration_ms"] / 1000 if r["duration_ms"] is not None else None,
                             "cypher_queries": sum(c[0] == "cypher" for c in calls),
                             "sql_queries": sum(c[0] == "sql" for c in calls),
-                            "replayed": len(calls), "replay_same": same}
+                            "replayed": len(calls), "replay_same": same, "replay_same_error": same_error}
                 runs.append(row)
     finally:
         con.close()
@@ -168,7 +172,8 @@ def report(project: Project, questions: list[dict]) -> dict:
                                 .items() if f in ("recorded", "missing", "correct")} for t in ask.TOOLSETS}
                         for k in kinds},
             "replay": {"queries": sum(r.get("replayed", 0) for r in runs),
-                       "same": sum(r.get("replay_same", 0) for r in runs)}}
+                       "same": sum(r.get("replay_same", 0) for r in runs),
+                       "same_error": sum(r.get("replay_same_error", 0) for r in runs)}}
 
 
 def _num(x, fmt: str) -> str:
@@ -207,8 +212,11 @@ def render(rep: dict) -> str:
     for k, ts in rep["by_kind"].items():
         lines.append(f"{k}: " + ", ".join(f"{t} {s['correct']} of {s['recorded']}" for t, s in ts.items()))
     lines.append("")
-    lines.append(f"replayed {rep['replay']['queries']} recorded queries against the store: "
-                 f"{rep['replay']['same']} gave the same rows")
+    r = rep["replay"]
+    # A query that failed when it was recorded gives no rows: it is counted apart, never as rows.
+    lines.append(f"replayed {r['queries']} recorded queries against the store: "
+                 f"{r['same'] - r['same_error']} gave the same rows"
+                 + (f", {r['same_error']} failed with the same error" if r["same_error"] else ""))
     return "\n".join(lines)
 
 

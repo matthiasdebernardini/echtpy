@@ -13,24 +13,26 @@ IDENTITY = {"GIT_AUTHOR_NAME": "Test Author", "GIT_AUTHOR_EMAIL": "test@example.
 BASE = datetime(2026, 12, 1, 8, 0, 0)
 
 
-def git(repo, *args, when: datetime | None = None) -> str:
+def git(repo, *args, when: datetime | None = None, authored: datetime | None = None) -> str:
     env = {**os.environ, **IDENTITY}
     if when:
-        stamp = (when + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+02:00")
-        env |= {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
+        stamp = lambda t: (t + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+02:00")
+        env |= {"GIT_AUTHOR_DATE": stamp(authored or when), "GIT_COMMITTER_DATE": stamp(when)}
     return subprocess.run(["git", *args], cwd=repo, env=env, check=True,
                           capture_output=True, text=True).stdout.strip()
 
 
-def commit(repo, message: str, when: datetime, files: dict[str, str | None]) -> str:
-    """Write (or delete, for None) files and commit them at a UTC time; returns the hash."""
+def commit(repo, message: str, when: datetime, files: dict[str, str | None],
+           authored: datetime | None = None) -> str:
+    """Write (or delete, for None) files and commit them at a UTC time; returns the hash.
+    authored is an earlier author time, as a rebase, an amend or a cherry-pick leaves it."""
     for name, text in files.items():
         if text is None:
             git(repo, "rm", "-q", name)
         else:
             (repo / name).write_text(text, encoding="utf-8")
             git(repo, "add", name)
-    git(repo, "commit", "-q", "-m", message, when=when)
+    git(repo, "commit", "-q", "-m", message, when=when, authored=authored)
     return git(repo, "rev-parse", "HEAD")
 
 
@@ -142,6 +144,10 @@ def linked(env):
     h["trailer_only"] = commit(repo, "c trailer only\n\nClaude-Session: https://claude.ai/code/session_Xyz9",
                                at(70), {"f.txt": "8\n"})
     h["two_calls"] = commit(repo, "c two calls", at(80), {"f.txt": "9\n"})
+    # Written earlier, by whoever, and given a new commit time inside a later call.
+    h["rebased"] = commit(repo, "c rebased", at(90), {"f.txt": "10\n"}, authored=at(85))
+    h["amended"] = commit(repo, "c amended", at(92), {"f.txt": "11\n"}, authored=at(86))
+    h["amended_printed"] = commit(repo, "c amended, hash printed", at(94), {"f.txt": "12\n"}, authored=at(87))
     gittables.load(con, proj)
 
     store.upsert(con, "sessions", [{"session_id": s, "started_at": at(-60)} for s in ("s1", "s2", "s3")])
@@ -169,6 +175,11 @@ def linked(env):
         # Two calls, one session: tied, but no single call.
         call("t_two_a", "s3", at(79.99), at(80.01)),
         call("t_two_b", "s3", at(79.98), at(80.02)),
+        # A rebase in a shell call, and an amend in a git commit call: neither wrote the commit.
+        call("t_rebase", "s1", at(89.9), at(90.1)),
+        call("t_amend", "s2", at(91.9), at(92.1), commit_call=True),
+        # An amend that printed the new hash is tied by rule 1: the session did make that commit.
+        call("t_amend_printed", "s3", at(93.9), at(94.1), commit_call=True, hashes=[h["amended_printed"][:7]]),
     ])
     linker.link(con, proj)
     made = {r["hash"]: r for r in rows(con, "SELECT * FROM commit_sessions")}
@@ -199,6 +210,13 @@ def test_no_tie_when_shared_or_outside(linked):
     h, made, _ = linked
     assert h["shared"] not in made
     assert h["outside"] not in made
+
+
+def test_a_commit_only_rewritten_in_a_call_is_not_tied_by_its_window(linked):
+    h, made, _ = linked
+    assert h["rebased"] not in made and h["amended"] not in made
+    r = made[h["amended_printed"]]
+    assert (r["session_id"], r["rule"], r["tool_call_id"]) == ("s3", "hash_in_output", "t_amend_printed")
 
 
 def test_one_session_two_calls(linked):

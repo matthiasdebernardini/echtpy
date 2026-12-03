@@ -71,8 +71,8 @@ SECRET_PATTERNS = [
     ("bearer", r"(?i:authorization)[\"']?\s*[:=,]\s*[\"']?(?i:bearer)\s+"
                r"((?=[A-Za-z._~+/=\-]*[0-9])[A-Za-z0-9._~+/=\-]{16,})"),
 ]
-SECRETS = [re.compile(p) for _, p in SECRET_PATTERNS]
-SECRETS_BYTES = [re.compile(p.encode()) for _, p in SECRET_PATTERNS]
+SECRETS = [(name, re.compile(p)) for name, p in SECRET_PATTERNS]
+SECRETS_BYTES = [(name, re.compile(p.encode())) for name, p in SECRET_PATTERNS]
 
 HOME_PATHS = [
     re.compile(r"/Users/[A-Za-z0-9._\-]+"),
@@ -111,8 +111,9 @@ class Report:
         ["files", "text_lines", "parquet_cells", "graph_values", "git_objects"], 0))
 
 
-def mask(s: str) -> str:
-    return f"{s[:6]}…{len(s)}"
+def mask(name: str, s: str | bytes) -> str:
+    # Its kind and length, never a character of it: any prefix shows a short password whole.
+    return f"{name}, {len(s)} characters"
 
 
 def word_mask(s: str) -> str:
@@ -223,9 +224,9 @@ class Scanner:
 
     def hits(self, v: str):
         """Every secret, exact secret and private word in v: (start, end, label, rule, shown)."""
-        for rx in SECRETS:
+        for name, rx in SECRETS:
             for m in rx.finditer(v):
-                yield (*m.span(), mask(m[0]), "secret", mask(m[m.lastindex or 0]))
+                yield (*m.span(), f"<secret: {mask(name, m[0])}>", "secret", mask(name, m[m.lastindex or 0]))
         for name, needles in self.exact:
             for needle in needles:
                 i = v.find(needle)
@@ -290,9 +291,9 @@ class Scanner:
         self.raw(data, path, where or "file")
 
     def raw(self, data: bytes, path: Path | str, where: str) -> None:
-        for rx in SECRETS_BYTES:
+        for name, rx in SECRETS_BYTES:
             for m in rx.finditer(data):
-                self.add(path, where, "secret", mask(m[m.lastindex or 0].decode("ascii", "replace")))
+                self.add(path, where, "secret", mask(name, m[m.lastindex or 0]))
         for name, needles in self.exact:
             if any(needle.encode() in data for needle in needles):
                 self.add(path, where, "exact-secret", name)

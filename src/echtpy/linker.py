@@ -16,9 +16,13 @@ SELECT CASE WHEN t.is_git_commit THEN 'commit_call_window' ELSE 'shell_call_wind
 FROM commits c JOIN tool_calls t
   ON t.tool_name = 'Bash' AND t.started_at IS NOT NULL AND t.ended_at IS NOT NULL
  AND c.committed_at BETWEEN t.started_at - INTERVAL 1 SECOND AND t.ended_at + INTERVAL 1 SECOND
+ AND c.authored_at BETWEEN t.started_at - INTERVAL 1 SECOND AND t.ended_at + INTERVAL 1 SECOND
  AND (t.is_git_commit OR t.in_repo)
 """
 
+# The two window rules need the commit to be written in the call, not only rewritten in it: a
+# rebase, an amend or a cherry-pick gives an older commit a new commit time, and would hand
+# another session's work to the session that ran it. Git keeps the author time through those.
 # Only the first rule that matches a commit counts. A git commit call is also a
 # Bash call, but rule 3 is reached only when no git commit call matched.
 # A plain shell call is the weakest evidence, so it must have run inside the repo:

@@ -64,7 +64,7 @@ Three tiers. Each one is rebuilt from the one before it, so deleting the tables 
 | Tables | One Parquet file per table, read with DuckDB | `.echtpy/tables/` in the project |
 | Links | One Relate graph file | `.echtpy/links.rl` |
 
-`echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.4 s. It builds new files aside and renames them over the old ones, so a reader never sees a half-written store.
+`echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.4 s. It builds new files aside and renames them over the old ones, so a reader never sees a half-written file. The files are renamed one after another: a reader that opens the store in that instant can see tables of the new build beside tables of the old one, and the next read is whole.
 
 **Inside a run the data is tables.** One row per prompt (`agent_runs`), per model message (`agent_traces`), per model request (`api_calls`), per tool call (`tool_calls`) and per file a tool call read or changed (`file_touches`). Git gives `commits` and `commit_files`. The app's error log gives `errors`. Meeting transcripts and the tasks made from them give `meetings`, `segments`, `tasks` and `task_refs`.
 
@@ -92,16 +92,18 @@ Every node carries the key of its table row. Rows read from transcripts and from
 Claude Code does not record which commit a session made. echtpy works it out from the transcript, with three rules tried in order, and stores the rule that fired on the `MADE` link:
 
 1. `hash_in_output`: the commit's short hash is printed in the result of a shell call whose command contains `git commit`.
-2. `commit_call_window`: the commit time falls inside a `git commit` shell call.
-3. `shell_call_window`: the commit time falls inside any shell call in the repo, if that gives exactly one session.
+2. `commit_call_window`: the commit was written inside a `git commit` shell call. Both its commit time and its author time fall in the call.
+3. `shell_call_window`: the same, for any shell call in the repo, if that gives exactly one session.
 
-A commit that no rule ties to exactly one session stays untied. echtpy does not guess. In the demo all five commits made by sessions are tied by rule 2, because the agent committed with `-q`, and the first commit, made by the recording script before any session, is untied.
+A commit that no rule ties to exactly one session stays untied. A rebase, an amend or a cherry-pick gives an older commit a new commit time and keeps its author time, so rules 2 and 3 do not hand it to the session that only rewrote it. Rule 3 is the weakest: a commit a person makes by hand while the agent's shell call is running in the repo is tied to that session. The rule's name is printed with every answer for that reason. In the demo all five commits made by sessions are tied by rule 2, because the agent committed with `-q`, and the first commit, made by the recording script before any session, is untied.
 
 A `Claude-Session:` trailer in a commit message is not a fourth rule. It points at an earlier session in a chain of continued sessions, so it becomes `CONTINUES`.
 
 ### The error hook
 
 `echtpy init` copies `echtpy_hook.py` (20 lines of code, standard library only) to the root of your project. Put `import echtpy_hook` at the app's entry point. Every uncaught error is then appended to `.echtpy-log/errors.jsonl` with its type, message, the frames inside the repo, and the git version that was running. The traceback still prints as before.
+
+If a file in the traceback changed after the app started, the hook logs no version. The code that ran was the older one, the file on disk is newer, and `why` then says the version is not known instead of blaming a commit that did not run.
 
 At ingest, echtpy runs `git blame` on the failing line **at the version that ran**, not at today's version. That is the `BLAMES` link. If the line has been rewritten since, `why` still explains the code that actually failed.
 
@@ -164,7 +166,7 @@ Error err_00000000f1  KeyError: 'JPY'  2026-12-09 10:30 UTC
 
 ## Which Relate store mode, and why
 
-A **single-file store**, opened in embedded mode through the `relate-db` Python package: `.echtpy/links.rl`. The committed one for the demo is `demo/.echtpy/links.rl` (36 KB).
+A **single-file store**, opened in embedded mode through the `relate-db` Python package: `.echtpy/links.rl`. The committed one for the demo is `demo/.echtpy/links.rl` (40 KB).
 
 - **One file to ship.** A project's whole linked history is one file that a judge, a colleague or an agent can open with `relate query --database ... --read-only`. No server to start.
 - **Rebuilt and swapped, never updated in place.** Relate allows no reader beside a writer on a single file. A full rebuild of the links is fast (0.15 s for 4,126 nodes in a spike on a real project), so ingest writes a new file aside and renames it over the old one. Readers always open read-only.
@@ -249,7 +251,7 @@ Limits of this evaluation: one small store, 16 questions written by the builder,
 
 ### Check it yourself, with no key
 
-`uv run echtpy demo eval` grades the recorded runs again and re-runs every recorded query against the committed store: 70 queries, and 70 give the same rows. Rows are compared in any order, because DuckDB does not fix the order of a query that has no `ORDER BY`.
+`uv run echtpy demo eval` grades the recorded runs again and re-runs every recorded query against the committed store. Of 70 queries, 68 give the same rows, and the 2 that failed when they were recorded fail with the same error. Rows are compared in any order, because DuckDB does not fix the order of a query that has no `ORDER BY`.
 
 Every step of every run is in the tables. The `replay` view gives each recorded query as a command to paste:
 
@@ -307,6 +309,8 @@ The gate reads text files, every cell of every Parquet file, every property in a
 | `private-word` | Words from a list you give it |
 | `unscannable` | Files it cannot read as text or as one of the formats above |
 
+A finding names the file, the place in it and the rule. For a secret it shows the kind and the length, never a character of it, so the gate's own output is safe to paste into a log.
+
 Before it was trusted, the gate was shown to fail: a key-shaped string planted in a transcript, a Parquet cell, a graph property and a bundled commit is found in each (`tests/test_gate.py`, `tests/test_committed_demo.py`). The committed demo passes with the real model key as the value to hunt for.
 
 On the committed demo the gate reads 68 files: 1,039 lines of text, 8,393 Parquet cells, 237 graph values and 42 git objects. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`.
@@ -318,6 +322,7 @@ Said plainly, because they decide whether this is useful to you.
 - **The case for the graph is not speed or reach.** On `why`, SQL over the tables gives the same answers as Cypher over the graph (`--sql` shows it, and `tests/test_why_parity.py` checks it), in about the same time. Three deeper walks were measured on a real project before building and none held up: the subagent tree is one level deep for 96% of subagents, sessions linked through shared files are unrelated past one step, and 92 to 97% of lines have no earlier version to walk back to. The case for the graph is the path as the answer, one file to ship, and a query that reads like the question.
 - **Not every commit is tied to a session.** In a spike on a real project, 208 of 224 commits (92.9%) were tied to exactly one session. The rest stay untied.
 - **The exact edit is best effort.** Files written by shell commands have no exact edit.
+- **A commit that was amended or rebased away loses its session.** If the commit that wrote a failing line is rewritten after the error, `why error` says that the commit is no longer in the history and names no session.
 - **Code that was never committed cannot be blamed.** If the failing file was new and not yet added when the app ran, `why` says so and names no commit. The hook's "uncommitted changes" flag does not count new files.
 - **A re-raised error is logged with the frames of the outer error.** Only frames inside the repo are kept.
 - **Meetings and tasks are tested, not demonstrated.** They run on an invented project in the tests. The demo has none, and no real meeting has been through them. Only the Superwhisper transcript shape is read. A segment id uses the first 8 characters of the meeting id, so two meetings that share those are refused.

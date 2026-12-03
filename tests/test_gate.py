@@ -121,7 +121,7 @@ def test_key_in_transcript_line(demo):
     append(t, json.dumps({"type": "user", "message": {"role": "user", "content": f"use {key}"}}))
     report = scan(demo)
     assert_found(report, "secret", t, key)
-    assert "sk-ant…" in gate.render(report)
+    assert f"secret: anthropic, {len(key)} characters" in gate.render(report)
 
 
 def test_key_in_json_string_nested_in_json_string(demo):
@@ -225,7 +225,7 @@ def test_key_in_file_name_on_disk(demo):
     key = anthropic_key()
     (demo / "transcripts" / key).mkdir()
     # The finding's path is the secret itself, so it names the directory with the key masked.
-    assert_found(scan(demo), "secret", demo / "transcripts" / gate.mask(key), key)
+    assert_found(scan(demo), "secret", demo / "transcripts" / f"<secret: {gate.mask('anthropic', key)}>", key)
 
 
 def test_exact_secret_from_environment(demo, monkeypatch):
@@ -349,7 +349,20 @@ def test_credential_format_bearer(tmp_path):
     f.write_text(f"curl -H 'Authorization: Bearer {token}' https://api.example.com\n")
     report = scan(f)
     assert_found(report, "secret", f, token)
-    assert [x.shown for x in report.findings] == [token[:6] + "…40"]
+    assert [x.shown for x in report.findings] == ["bearer, 40 characters"]
+
+
+@pytest.mark.parametrize("password", ["s3cr3t", "hunter2hunter2"])
+def test_a_finding_never_shows_a_character_of_a_password(tmp_path, password):
+    # Any prefix of a short password is the whole password.
+    f = tmp_path / "notes.txt"
+    f.write_text(f"DATABASE_URL=postgres://app:{password}@db.example.com/shop\n")
+    report = scan(f)
+    assert_found(report, "secret", f, password, password[:4])
+    assert [x.shown for x in report.findings] == [f"url-password, {len(password)} characters"]
+    (tmp_path / "blob.bin").write_bytes(b"\xff\xfe postgres://app:" + password.encode() + b"@db.example.com/shop")
+    report = scan(tmp_path / "blob.bin")
+    assert_found(report, "secret", tmp_path / "blob.bin", password, password[:4])
 
 
 @pytest.mark.parametrize("template", [

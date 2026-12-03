@@ -653,6 +653,33 @@ def test_clean_error_in_a_file_not_committed_yet_says_so(fx, capsys):
     ]
 
 
+def test_error_blamed_on_a_commit_that_was_amended_away_says_so(fx, capsys):
+    """The commit that wrote the failing line was amended after the error. Git still knows the old
+    commit by its hash, so ingest blames it, but the history no longer lists it. The line was
+    committed: why must not say it was not."""
+    old = fixture._commit(fx.repo, {"late.py": "def f(x):\n    return 1 / x\n"}, "add late",
+                          datetime(2026, 12, 8, 14, 0, tzinfo=UTC))
+    error = {"id": "err_00000000e3", "ts": "2026-12-08T14:05:00Z", "type": "ZeroDivisionError",
+             "message": "division by zero", "sha": old, "dirty": False,
+             "frames": [{"file": "late.py", "line": 2, "function": "f", "text": "    return 1 / x"}]}
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(error) + "\n")
+    fixture._git(fx.repo, "commit", "-q", "--amend", "-m", "add late, reworded")
+    assert fixture._git(fx.repo, "rev-parse", "HEAD") != old
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    for engine in ([], ["--sql"]):
+        _, out, _ = run(fx, capsys, "err_00000000e3", *engine)
+        assert out.splitlines()[1:3] == [
+            f"  at late.py:2 in f  (version {old[:7]}, clean tree)",
+            f"  the line was committed in {old[:7]}, which is no longer in the history (amended or rebased since "
+            "the error), so no session can be named",
+        ], engine
+        _, js, _ = run(fx, capsys, "err_00000000e3", "--json", *engine)
+        a = json.loads(js)
+        assert a["commit"] is None and a["error"]["blame_gone"] == old
+
+
 @pytest.mark.parametrize("line, why_not", [
     (5, "is not the line that ran"),  # uncommitted changes moved it down one line
     (9, "does not exist"),            # past the end of C5's store.py
