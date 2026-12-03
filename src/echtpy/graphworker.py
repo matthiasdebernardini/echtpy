@@ -19,8 +19,14 @@ from echtpy import ask
 
 
 def _rss_bytes() -> int:
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak if sys.platform == "darwin" else peak * 1024
+    """The memory this process holds now (Linux), or the most it has held (macOS)."""
+    try:
+        # Not getrusage on Linux: there a new process's peak starts at the peak of the process
+        # that started it, so a parent that once held a lot would end every query at once.
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except OSError:
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # macOS: bytes, and its own
 
 
 def main(links: str, timeout: float, memory: int) -> None:

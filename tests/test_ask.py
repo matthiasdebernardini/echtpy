@@ -447,6 +447,16 @@ def test_cypher_memory_cap(proj, monkeypatch):
         assert t.call("cypher", {"query": "RETURN 1 AS a"}) == ('{"a": 1}', 1, False)
 
 
+def test_the_memory_cap_counts_the_query_process_alone(proj, monkeypatch):
+    # On Linux, getrusage starts a new process's peak at its parent's peak: a parent that holds
+    # more than the cap must not end a small query.
+    monkeypatch.setattr(ask, "GRAPH_MEMORY", 200 * 2**20)
+    held = b"x" * (300 * 2**20)
+    with ask.Tools(proj, "graph-first") as t:
+        assert t.call("cypher", {"query": "RETURN 1 AS a"}) == ('{"a": 1}', 1, False)
+    assert len(held) == 300 * 2**20
+
+
 @pytest.mark.parametrize("query", ["CREATE (:Commit {hash: 'x'})", "MATCH (c:Commit) SET c.subject = 'x'",
                                    "MATCH (c:Commit) DETACH DELETE c", "MERGE (:File {path: 'x'})"])
 def test_cypher_refuses_writes(proj, query):
