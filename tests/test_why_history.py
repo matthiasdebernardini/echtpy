@@ -210,18 +210,21 @@ def test_the_committed_demo(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
 
     def demo(*flags):
-        cli.main(["demo", "why", "tally/invoice.py:86", "--history", *flags])
+        cli.main(["demo", "why", "tally/invoice.py:101", "--history", *flags])
         return capsys.readouterr().out
 
+    # The CSV line: written by the --csv session, then rewritten by the rounding session, each
+    # for its own task from the kickoff call.
     a = json.loads(demo("--json"))
     assert [(v["commit"]["short"], v["number"], v["text"].strip()) for v in a["history"]] == [
-        ("cdca595", 85, "writer.writerow([customer, currency, str(round_total(total, currency))])"),
-        ("b4cd328", 64, 'writer.writerow([customer, currency, f"{total:.2f}"])'),
+        ("4a4f7e9", 100, "writer.writerow([customer, currency, round_total(amount, currency)])"),
+        ("e5e94a1", 77, 'writer.writerow([customer, currency, amount.quantize(Decimal("0.01"))])'),
     ]
-    assert [v["session"]["id"][:8] for v in a["history"]] == ["2053a070", "20b8556b"]
-    assert [v["made_by"]["index"] for v in a["history"]] == [1, 2]
+    assert [v["session"]["id"][:8] for v in a["history"]] == ["895b3fa1", "5d67fa87"]
+    assert [v["made_by"]["index"] for v in a["history"]] == [1, 3]
+    assert [[t["id"] for t in v["tasks"]] for v in a["history"]] == [["task_59ee4c9e"], ["task_630e1da7"]]
     assert a["history_end"] == "new"
     assert comparable(a) == comparable(json.loads(demo("--json", "--sql")))
     lines = demo().splitlines()
-    assert lines[0] == "Line 86 of tally/invoice.py: 1 earlier version"
-    assert lines[-2] == "  new in b4cd328: it replaced nothing"
+    assert lines[0] == "Line 101 of tally/invoice.py: 1 earlier version"
+    assert lines[-2] == "  new in e5e94a1: it replaced nothing"

@@ -1,0 +1,108 @@
+diff --git a/tally/__main__.py b/tally/__main__.py
+index 7337881..ed9e707 100644
+--- a/tally/__main__.py
++++ b/tally/__main__.py
+@@ -13,8 +13,9 @@ def main(argv=None):
+     parser.add_argument("file", help="JSON file with a list of invoices")
+     parser.add_argument("--csv", action="store_true", help="print customer,currency,total CSV instead of the table")
+     args = parser.parse_args(argv)
++    skipped = []
+     try:
+-        result = totals(load(args.file))
++        result = totals(load(args.file), skipped)
+     except (OSError, json.JSONDecodeError, InvoiceError) as e:
+         # Caught here, so the hook never sees it: record it explicitly.
+         echtpy_hook.record(*sys.exc_info())
+@@ -25,7 +26,10 @@ def main(argv=None):
+     else:
+         for line in format_totals(result):
+             print(line)
+-    return 0
++    for message in skipped:
++        # Never guess a currency's decimals: leave it out, say so, and signal it in the exit code.
++        print(f"tally: {args.file}: skipped, {message}", file=sys.stderr)
++    return 2 if skipped else 0
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tally/invoice.py b/tally/invoice.py
+index cd35f69..32a9323 100644
+--- a/tally/invoice.py
++++ b/tally/invoice.py
+@@ -9,6 +9,7 @@ from decimal import ROUND_HALF_EVEN, Decimal
+ CURRENCY_DECIMALS = {
+     "USD": 2,
+     "EUR": 2,
++    "JPY": 0,  # ISO 4217: yen has no minor unit
+ }
+ 
+ 
+@@ -61,8 +62,13 @@ def invoice_total(invoice, where="invoice"):
+     return total
+ 
+ 
+-def totals(invoices):
+-    """Return {(customer, currency): Decimal total} over a list of invoice dicts."""
++def totals(invoices, skipped=None):
++    """Return {(customer, currency): Decimal total} over a list of invoice dicts.
++
++    An unknown currency raises InvoiceError, unless `skipped` (a list) is given: then
++    that invoice is left out of the totals and its "invoice N: unknown currency ..."
++    message is appended to `skipped`, so one new currency cannot stop the whole run.
++    """
+     if not isinstance(invoices, list):
+         raise InvoiceError("expected a JSON list of invoices")
+     result = {}
+@@ -73,7 +79,13 @@ def totals(invoices):
+         for field in ("customer", "currency"):
+             if not isinstance(invoice.get(field), str) or not invoice[field]:
+                 raise InvoiceError(f"{where}: {field} must be a non-empty string")
+-        currency_decimals(invoice["currency"], where)  # reject an unknown currency up front
++        try:
++            currency_decimals(invoice["currency"], where)
++        except InvoiceError as e:
++            if skipped is None:
++                raise
++            skipped.append(str(e))
++            continue
+         key = (invoice["customer"], invoice["currency"])
+         result[key] = result.get(key, Decimal(0)) + invoice_total(invoice, where)
+     return result
+diff --git a/tests/test_invoice.py b/tests/test_invoice.py
+index a22f0be..d44806f 100644
+--- a/tests/test_invoice.py
++++ b/tests/test_invoice.py
+@@ -103,16 +103,26 @@ class MainTest(unittest.TestCase):
+         self.assertEqual(out.getvalue(), "customer,currency,total\n"
+                          "Acme Corp,EUR,50.99\nAcme Corp,USD,145.28\nGlobex,EUR,37.04\nGlobex,USD,35.00\n")
+ 
+-    def test_unknown_currency_reports_and_records(self):
++    def test_unknown_currency_is_skipped_and_reported(self):
+         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+-            json.dump([{"customer": "A", "currency": "GBP", "lines": [{"qty": 1, "unit_price": 1}]}], f)
++            json.dump([{"customer": "A", "currency": "GBP", "lines": [{"qty": 1, "unit_price": 1}]},
++                       {"customer": "B", "currency": "USD", "lines": [{"qty": 1, "unit_price": 2}]}], f)
+         self.addCleanup(os.remove, f.name)
+         err, out = io.StringIO(), io.StringIO()
+-        with mock.patch("echtpy_hook.record") as record, redirect_stderr(err), redirect_stdout(out):
+-            self.assertEqual(main([f.name]), 1)
+-        record.assert_called_once()
+-        self.assertIn("unknown currency 'GBP'", err.getvalue())
+-        self.assertEqual(out.getvalue(), "")
++        with redirect_stderr(err), redirect_stdout(out):
++            self.assertEqual(main([f.name]), 2)
++        self.assertIn("skipped, invoice 0: unknown currency 'GBP'", err.getvalue())
++        self.assertEqual(out.getvalue(), "B\tUSD\t2.00\n")
++
++    def test_jpy_has_no_decimals(self):
++        self.assertEqual(CURRENCY_DECIMALS["JPY"], 0)
++        self.assertEqual(format_totals({("K", "JPY"): Decimal("4050")}), ["K\tJPY\t4050"])
++
++    def test_totals_skips_unknown_only_when_asked(self):
++        invoices = [{"customer": "A", "currency": "GBP", "lines": []}]
++        skipped = []
++        self.assertEqual(totals(invoices, skipped), {})
++        self.assertEqual(len(skipped), 1)
+ 
+     def test_bad_input_reports_and_records(self):
+         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:

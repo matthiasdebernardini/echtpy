@@ -344,3 +344,197 @@ def test_task_query_pastes_run(fx, capsys):
             res = subprocess.run(argv, cwd=cwd and shlex.split(cwd)[1], capture_output=True, text=True)
             assert res.returncode == 0 and "exception" not in res.stdout + res.stderr.lower(), (paste, res.stderr)
             assert T1 in res.stdout, paste
+
+
+S7 = "11111111-0000-4000-8000-000000000007"
+S8 = "11111111-0000-4000-8000-000000000008"
+ERR7 = "err_00000000f7"
+SIGN = "SIGN = '$'\n"
+
+
+def cited_earlier(fx, capsys) -> str:
+    """S7 cites task 4 in prompt 1, commits C11 in prompt 2 and cites task 2 in prompt 3, after C11.
+    S8, earlier, cites task 5 and commits nothing. ERR7 ran at C11 and failed in its line."""
+    r = fixture.RECORDED_ROOT
+    s8 = Transcript(S8, cwd=r, start=datetime(2026, 12, 9, 13, 30, 0))
+    fx.runs["s8"] = s8.prompt(f"look at {T5}")
+    s8.write(fx.transcripts)
+    s7 = Transcript(S7, cwd=r, start=datetime(2026, 12, 9, 14, 0, 0))
+    fx.runs["s7_1"] = s7.prompt(f"show the currency sign on totals, see {T4}")
+    s7.tool("Write", {"file_path": f"{r}/sign.py", "content": SIGN}, "File created.",
+            tool_use_result=write_result(f"{r}/sign.py", SIGN))
+    fx.runs["s7_2"] = s7.prompt("commit it")
+    c11 = fx.commits["C11"] = commit(fx, "sign.py", SIGN, "currency sign", datetime(2026, 12, 9, 14, 0, 5))
+    s7.bash_commit("git commit -qm 'currency sign'", c11[:7], "currency sign")
+    fx.runs["s7_3"] = s7.prompt(f"next, {T2}")
+    s7.write(fx.transcripts)
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps({"id": ERR7, "ts": "2026-12-09T15:00:00Z", "type": "NameError", "message": "SIGN",
+                            "sha": c11, "dirty": False,
+                            "frames": [{"file": "sign.py", "line": 1, "function": "<module>"}]}) + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    return c11
+
+
+T4_PAIR = [f'  <- Task {T4}  "Currency sign on totals"', MEET + '[01:20] Eli: "Totals should show the currency sign."']
+
+
+def test_a_task_cited_in_an_earlier_prompt_of_the_session_that_made_the_commit(fx, capsys):
+    c11 = cited_earlier(fx, capsys)
+    a = answer(fx, capsys, c11)
+    assert a["made"]["run_id"] == fx.runs["s7_2"] and a["made_by"]["run_id"] == fx.runs["s7_2"]
+    assert a["tasks"] == [{"id": T4, "title": "Currency sign on totals", "segment": sentence(4), "meeting": WEEKLY,
+                           "via": "prompt"}]
+    lines = both(fx, capsys, c11)
+    assert lines[2:5] == ['  <- Prompt 2 of 3  "commit it"', *T4_PAIR]
+    t = answer(fx, capsys, T4)
+    assert [(c["id"], c["via"]) for c in t["made_for"]["commits"]] == [(c11, "prompt"), (fx.commits["C9"], "commit")]
+
+
+def test_a_task_cited_after_the_commit_or_in_another_session_is_not_tied(fx, capsys):
+    c11 = cited_earlier(fx, capsys)
+    assert [t["id"] for t in answer(fx, capsys, c11)["tasks"]] == [T4]
+    for task, run in ((T2, "s7_3"), (T5, "s8")):
+        t = answer(fx, capsys, task)
+        assert [p["run_id"] for p in t["cited_by"]["prompts"]] == [fx.runs[run]]
+        assert c11 not in [c["id"] for c in t["made_for"]["commits"]]
+
+
+def test_the_walk_from_an_error_to_a_task_cited_earlier(fx, capsys):
+    c11 = cited_earlier(fx, capsys)
+    lines = both(fx, capsys, ERR7)
+    assert lines[2] == f'  <- Commit {c11[:7]}  "currency sign"  2026-12-09 14:00 UTC'
+    assert lines[4:7] == ['  <- Prompt 2 of 3  "commit it"', *T4_PAIR]
+    assert lines[-1] == f"ids: error={ERR7} commit={c11} session={S7} run={fx.runs['s7_2']} task={T4}"
+    a = answer(fx, capsys, ERR7)
+    assert a["line"]["commit"] == c11 and [(t["id"], t["via"]) for t in a["tasks"]] == [(T4, "prompt")]
+
+
+S9 = "11111111-0000-4000-8000-000000000009"
+
+
+def cited_in_the_commits_second(fx, capsys) -> str:
+    """S9 writes a file and commits C12, which git stamps 14:30:05 (stored as 05.000). Its next
+    prompt cites task 4 at 14:30:05.200, after the stored time but in the commit's second; the one
+    after cites task 2 at 14:30:06.000, in the following second."""
+    r = fixture.RECORDED_ROOT
+    s9 = Transcript(S9, cwd=r, start=datetime(2026, 12, 9, 14, 30, 0))
+    fx.runs["s9_1"] = s9.prompt("write the sign module")                                  # 14:30:01
+    s9.tool("Write", {"file_path": f"{r}/sign.py", "content": SIGN}, "File created.",
+            tool_use_result=write_result(f"{r}/sign.py", SIGN))                           # :02-:03
+    c12 = fx.commits["C12"] = commit(fx, "sign.py", SIGN, "sign module", datetime(2026, 12, 9, 14, 30, 5))
+    s9.bash_commit("git commit -qm 'sign module'", c12[:7], "sign module")               # :04-:05
+    fx.runs["s9_2"] = s9.prompt(f"that was for {T4}")
+    s9.records[-1]["timestamp"] = "2026-12-09T14:30:05.200Z"
+    fx.runs["s9_3"] = s9.prompt(f"and for {T2}")
+    s9.records[-1]["timestamp"] = "2026-12-09T14:30:06.000Z"
+    s9.write(fx.transcripts)
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    return c12
+
+
+def test_a_prompt_in_the_commits_second_counts_for_it(fx, capsys):
+    c12 = cited_in_the_commits_second(fx, capsys)
+    a = answer(fx, capsys, c12)
+    assert [(t["id"], t["via"]) for t in a["tasks"]] == [(T4, "prompt")]
+    assert [p["run_id"] for p in a["prompts"]] == [fx.runs["s9_1"], fx.runs["s9_2"]]
+    t4, t2 = answer(fx, capsys, T4), answer(fx, capsys, T2)
+    assert c12 in [c["id"] for c in t4["made_for"]["commits"]]
+    assert c12 not in [c["id"] for c in t2["made_for"]["commits"]]
+    # The prompt in the commit's second lists the commit as made from it on; the next one does not.
+    hits = {h["id"]: h for h in answer(fx, capsys, "that was for")["hits"] + answer(fx, capsys, "and for")["hits"]}
+    assert [c["hash"] for c in hits[fx.runs["s9_2"]]["commits"]] == [c12]
+    assert hits[fx.runs["s9_3"]]["commits"] == []
+    # echtpy tasks follows the same rule as echtpy why task_<id>.
+    cli.main([*fx.args(), "tasks", "--json"])
+    listed = {t["id"]: t for t in json.loads(capsys.readouterr().out)["tasks"]}
+    for task, why_answer in ((T4, t4), (T2, t2)):
+        assert ({(c["hash"], c["via"]) for c in listed[task]["commits"]}
+                == {(c["id"], c["via"]) for c in why_answer["made_for"]["commits"]})
+
+
+SEG1_HIT = [f'  Segment {SEG}_1  [00:03] Dana: "We bill in dollars and euros, two decimals each."  2026-12-01 15:00 UTC',
+            '    in Meeting "Weekly call with the shop"  2026-12-01',
+            f'    -> Task {T1}  "Round totals per currency"']
+
+
+def test_text_finds_a_meeting_sentence_and_its_task(fx, capsys):
+    a = answer(fx, capsys, "dollars euros")
+    assert a["hits"] == [{"kind": "segment", "id": f"{SEG}_1", "time": "2026-12-01T15:00:03Z",
+                          "segment": sentence(1), "meeting": WEEKLY,
+                          "tasks": [{"id": T1, "title": "Round totals per currency"}]}]
+    assert both(fx, capsys, "dollars euros") == ['Text "dollars euros": 1 hit, newest first', *SEG1_HIT]
+
+
+def test_text_finds_a_task_title(fx, capsys):
+    a = answer(fx, capsys, "per currency")
+    (hit,) = [h for h in a["hits"] if h["kind"] == "task"]
+    assert hit == {"kind": "task", "id": T1, "time": "2026-12-09T08:00:00Z",
+                   "task": {"id": T1, "title": "Round totals per currency", "segment": sentence(1),
+                            "meeting": WEEKLY},
+                   "cited_by": 1, "made_for": 2}
+    lines = both(fx, capsys, "per currency")
+    assert lines[-3:] == [f'  Task {T1}  "Round totals per currency"  2026-12-09 08:00 UTC',
+                          "  " + MEET + SENTENCES[T1],
+                          f"    -> cited by 1 prompt, 2 commits made for it; see echtpy why {T1}"]
+
+
+def test_text_in_a_task_title_and_its_sentence_finds_both_newest_first(fx, capsys):
+    a = answer(fx, capsys, "Safari")
+    assert [(h["kind"], h["id"]) for h in a["hits"]] == [("task", T2), ("segment", f"{SEG}_2")]
+    assert both(fx, capsys, "Safari") == [
+        'Text "Safari": 2 hits, newest first',
+        f'  Task {T2}  "Fix the Safari export"  2026-12-09 08:01 UTC',
+        "  " + MEET + SENTENCES[T2],
+        f"    -> cited by 0 prompts, 2 commits made for it; see echtpy why {T2}",
+        f'  Segment {SEG}_2  [01:05] Eli: "The export breaks on Safari."  2026-12-01 15:01 UTC',
+        '    in Meeting "Weekly call with the shop"  2026-12-01',
+        f'    -> Task {T2}  "Fix the Safari export"',
+    ]
+
+
+def test_text_finds_a_task_whose_meeting_file_is_gone(fx, capsys):
+    (hit,) = [h for h in answer(fx, capsys, "old export")["hits"] if h["kind"] == "task"]
+    assert hit["task"]["segment"] is None and hit["task"]["meeting"] is None
+    assert both(fx, capsys, "old export")[-3:] == [
+        f'  Task {T5}  "Keep the old export"  2026-12-09 08:04 UTC',
+        "    <- Meeting: the sentence is in no meeting in the store",
+        f"    -> cited by 0 prompts, 1 commit made for it; see echtpy why {T5}"]
+
+
+def test_text_finds_a_sentence_no_task_was_made_from(fx, capsys):
+    untitled = {"id": "call-2026-12-03", "datetime": "2026-12-03T16:00:00Z",
+                "speakers": [{"number": 0, "name": "Gus"}],
+                "segments": [{"text": "The invoices print twice.", "start": 61.6, "end": 63.0, "speaker": 0}]}
+    (fx.root / "call.json").write_text(json.dumps(untitled))
+    cli.main([*fx.args(), "meetings", "add", str(fx.root / "call.json")])
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    (hit,) = answer(fx, capsys, "print twice")["hits"]
+    assert (hit["kind"], hit["time"], hit["tasks"]) == ("segment", "2026-12-03T16:01:01Z", [])
+    assert both(fx, capsys, "print twice")[1:] == [
+        f'  Segment {hit["id"]}  [01:01] Gus: "The invoices print twice."  2026-12-03 16:01 UTC',
+        f"    in Meeting {hit['meeting']['id']}  2026-12-03",
+        "    -> no task was made from this sentence"]
+
+
+def test_show_query_prints_the_segment_query_and_its_paste_runs(fx, capsys):
+    tools = {"relate": links.relate_cli(), "duckdb": shutil.which("duckdb")}
+    for engine, needle in (([], "(m:Meeting)-[:SAID]->(s:Segment {id: $segment})"),
+                           (["--sql"], "WHERE s.segment_id = $segment")):
+        lines = text(fx, capsys, "dollars euros", "--show-query", *engine)
+        assert any(needle in line for line in lines), engine
+        pastes = [line.removeprefix("paste: ") for line in lines
+                  if line.startswith("paste: ") and " ".join(needle.split()) in line]
+        assert len(pastes) == 1, engine
+        cwd, rest = (pastes[0].split(" && ", 1) if pastes[0].startswith("cd ") else (None, pastes[0]))
+        argv = shlex.split(rest)
+        if tools[argv[0]] is None:
+            pytest.skip(f"the {argv[0]} command line is not on PATH")
+        extra = ["--json"] if argv[0] == "relate" else ["-json"]
+        argv = [tools[argv[0]], *(argv[1:] + extra if argv[0] == "relate" else extra + argv[1:])]
+        res = subprocess.run(argv, cwd=cwd and shlex.split(cwd)[1], capture_output=True, text=True)
+        assert res.returncode == 0 and "exception" not in res.stdout + res.stderr.lower(), (pastes[0], res.stderr)
+        assert f"{SEG}_1" in res.stdout and T1 in res.stdout, pastes[0]

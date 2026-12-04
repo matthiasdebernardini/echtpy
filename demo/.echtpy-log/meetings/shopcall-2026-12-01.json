@@ -1,0 +1,42 @@
+{
+ "id": "shopcall-2026-12-01",
+ "title": "Kickoff call with the shop",
+ "datetime": "2026-12-01T15:00:00Z",
+ "turns": [
+  {
+   "idx": 1,
+   "speaker": "Sam",
+   "start": 2.0,
+   "end": 9.0,
+   "text": "So the first version reads your invoice file and prints one total per customer and currency."
+  },
+  {
+   "idx": 2,
+   "speaker": "Dana",
+   "start": 10.0,
+   "end": 18.0,
+   "text": "Yes. And we need the totals as CSV too, so finance can paste them into the spreadsheet."
+  },
+  {
+   "idx": 3,
+   "speaker": "Sam",
+   "start": 19.0,
+   "end": 22.0,
+   "text": "Fine. Which currencies do you bill in?"
+  },
+  {
+   "idx": 4,
+   "speaker": "Dana",
+   "start": 23.0,
+   "end": 34.0,
+   "text": "Dollars and euros, two decimals each. Any other currency: stop, never guess its decimals."
+  },
+  {
+   "idx": 5,
+   "speaker": "Sam",
+   "start": 35.0,
+   "end": 38.0,
+   "text": "Understood. I will send a first version this week."
+  }
+ ]
+}

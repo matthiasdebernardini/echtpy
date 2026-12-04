@@ -27,16 +27,25 @@ FROM commits c JOIN tool_calls t
 # Bash call, but rule 3 is reached only when no git commit call matched.
 # A plain shell call is the weakest evidence, so it must have run inside the repo:
 # a session that also worked elsewhere must not pick up a commit by coincidence.
+# Rule 3 also needs the commit's author to be someone whose commits rule 1 or 2 tied here. On a
+# real project 34 of its 65 ties were another person's commits, made elsewhere and fetched later,
+# whose times fell inside some long shell call. Rule 1 and 2 ties alone name the authors: a rule 3
+# tie, or a candidate shared by two sessions, is the kind of coincidence this guards against.
 COMMIT_SESSIONS = f"""
 INSERT OR REPLACE INTO commit_sessions
 WITH cand AS ({CANDIDATES}),
-first_rule AS (SELECT hash, min(rank) AS rank FROM cand GROUP BY hash)
+first_rule AS (SELECT hash, min(rank) AS rank FROM cand GROUP BY hash),
+ranked AS (SELECT * FROM cand JOIN first_rule USING (hash, rank)),
+single AS (SELECT hash FROM ranked GROUP BY hash HAVING count(DISTINCT session_id) = 1),
+authors AS (SELECT DISTINCT lower(c.author_email) AS email
+            FROM ranked r JOIN single USING (hash) JOIN commits c USING (hash)
+            WHERE r.rank < 3 AND c.author_email <> '')
 SELECT e.hash, any_value(e.session_id), any_value(e.rule),
        CASE WHEN count(DISTINCT e.tool_call_id) = 1 THEN any_value(e.tool_call_id) END,
        CASE WHEN count(DISTINCT e.tool_call_id) = 1 THEN any_value(e.run_id) END
-FROM cand e JOIN first_rule USING (hash, rank)
+FROM ranked e JOIN single USING (hash) JOIN commits c USING (hash)
+WHERE e.rank < 3 OR lower(c.author_email) IN (SELECT email FROM authors)
 GROUP BY e.hash
-HAVING count(DISTINCT e.session_id) = 1
 """
 
 # The trailer names the claude.ai session as session_<X>; the transcript records

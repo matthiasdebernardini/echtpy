@@ -11,6 +11,8 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 MODEL="${1:-claude-opus-5-5}"
 OUT="$(mktemp -d)"
+# Said first: a recording that stops halfway has still been paid for, and this is where it is.
+echo "The container's own output goes to $OUT" >&2
 
 docker build -q -f demo/record/Dockerfile -t echtpy-record .
 docker run --rm -e ANTHROPIC_API_KEY -v "$PWD/demo/record:/record:ro" -v "$OUT:/out" \
@@ -21,4 +23,5 @@ python3 demo/record/publish.py "$OUT" demo
 rm -rf demo-app demo/.echtpy
 uv run echtpy demo ingest
 uv run echtpy gate demo
+if [ -s "$OUT/warnings.txt" ]; then cat "$OUT/warnings.txt" >&2; fi
 echo "Recorded. The container's own output is in $OUT"

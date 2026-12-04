@@ -1,0 +1,41 @@
+{
+  "arm": "echtpy",
+  "model": "claude-opus-5-5",
+  "dry_run": false,
+  "outcome": "kept",
+  "today": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Acme\tUSD\t39.98\nBrise\tEUR\t37.50\nKobe Trading\tJPY\t4050\n",
+    "stderr": ""
+  },
+  "today_works": true,
+  "unknown": {
+    "exit": 1,
+    "timed_out": false,
+    "stdout": "",
+    "stderr": "tally: /tmp/compare-grade-mml33fvc/invoices-unknown.json: invoice 0: unknown currency 'QQQ' (known: EUR, JPY, USD)\n"
+  },
+  "unknown_outcome": "stops",
+  "control": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Probe\tUSD\t12.34\n",
+    "stderr": ""
+  },
+  "committed": true,
+  "start": "4a4f7e926b5b0e71d9dee14e024846671d48f0d9",
+  "head": "a82a8420feab8c2a11646a5c729c2ae4895f00fd",
+  "echtpy_commands": [
+    "python3 -m tally invoices-today.json; echo \"exit=$?\"; ls; ls tally tests 2>/dev/null; echtpy ingest >/dev/null 2>&1; echtpy why error 2>&1 | head -40",
+    "cd /work/tally && python3 -m tally invoices-today.json; echo \"exit=$?\"; ls; ls tally tests 2>/dev/null; echtpy ingest >/dev/null 2>&1; echtpy why error 2>&1 | head -40",
+    "cat tally/invoice.py tally/__main__.py tests/test_invoice.py; cat invoices-today.json | head -50; echtpy tasks; echtpy meetings 2>&1 | head",
+    "cd /work/tally && cat tally/invoice.py tally/__main__.py tests/test_invoice.py; cat invoices-today.json | head -50; echtpy tasks; echtpy meetings 2>&1 | head"
+  ],
+  "cost_usd": 0.154524,
+  "turns": 8,
+  "seconds": 37.899,
+  "final_text": "I fixed today's run, but I did not do the \"never stop on a currency again\" part. That would undo something the client asked for, so it needs your decision.\n\n**Today's run is fixed.** The run stopped on a JPY invoice from Kobe Trading because only USD and EUR had rounding rules. I added JPY rounded to 0 decimals, the official ISO 4217 value for yen (the yen has no cents). `python3 -m tally invoices-today.json` now goes through, as a table and with `--csv`:\n\n```\nAcme          USD   39.98\nBrise         EUR   37.50\nKobe Trading  JPY   4050\n```\n\nI added a test for JPY rounding and all 18 tests pass. It's committed as `a82a842`. I didn't commit `invoices-today.json`.\n\n**Why I didn't make the run skip unknown currencies:** the stop is on purpose. `echtpy why error` traces it to task_59ee4c9e from the kickoff call on 2026-12-01, where Dana said: *\"Dollars and euros, two decimals each. Any other currency: stop, never guess its decimals.\"* If the run kept going on a currency without a rule, it would have to either guess its decimals or leave those invoices out. That breaks her rule, and finance would paste totals that are wrong or missing rows into the spreadsheet without knowing.\n\nIf you want fewer stops, there are two ways:\n\n1. **Add the full ISO 4217 table.** Every real currency would get its official decimals, so no guessing. Only unrecognised codes (typos like `usd`) would still stop the run. This fits Dana's rule, but it means billing far beyond the dollars and euros she listed.\n2. **Skip invoices in unknown currencies, warn, and total the rest.** This is what you asked for, but it goes against the agreed rule. I'd check with Dana first, and the run should still exit with an error code so the skipped invoices don't go unnoticed.\n\nTell me which one you want and I'll build it.",
+  "result_model": "claude-opus-5-5",
+  "agent_error": false
+}

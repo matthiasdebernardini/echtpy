@@ -35,6 +35,24 @@ SELECT t.task_id, 'commit', c.hash FROM tasks t JOIN commits c
 """
 
 
+def by_commit(t: str, commit: str) -> str:
+    """The Cypher or SQL condition that the transcript time t is at or before the commit time
+    commit, both in epoch ms. Git stamps a commit in whole seconds (gittables reads %cI) and a
+    transcript in milliseconds, so a commit covers its whole second: t counts when it is before
+    the end of that second."""
+    return f"{t} < {commit} + 1000"
+
+
+# The runs that cite a task joined to the commits their session made, as CITES, HAS_RUN and
+# MADE hold them.
+CITED_MADE_SQL = f"""\
+FROM task_refs x JOIN agent_runs u ON u.run_id = x.ref
+            JOIN sessions e ON e.session_id = u.session_id
+            JOIN commit_sessions k ON k.session_id = e.session_id
+            JOIN commits c ON c.hash = k.hash
+            WHERE x.kind = 'run' AND {by_commit("epoch_ms(u.started_at)", "epoch_ms(c.committed_at)")}"""
+
+
 def _num(v) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise ValueError(f"not a number: {v!r}")
@@ -270,29 +288,41 @@ def render_show(m: dict) -> str:
 
 
 def tasks(project: Project) -> dict:
-    con = _connect(project, ["tasks", "task_refs", "segments", "meetings", "commits"])
+    con = _connect(project, ["tasks", "task_refs", "segments", "meetings", "commits", "agent_runs", "sessions",
+                             "commit_sessions"])
     try:
         rows = _rows(con, """
             SELECT t.task_id AS id, t.title, t.created_at, t.segment_id, s.meeting_id, m.title AS meeting_title,
                    s.speaker, s.start_s, s.text
             FROM tasks t LEFT JOIN segments s USING (segment_id) LEFT JOIN meetings m USING (meeting_id)
             ORDER BY t.created_at, t.task_id""")
-        refs = _rows(con, """
-            SELECT r.task_id, r.kind, r.ref, c.short FROM task_refs r
-            LEFT JOIN commits c ON r.kind = 'commit' AND c.hash = r.ref
-            ORDER BY r.task_id, r.kind, c.committed_at, r.ref""")
+        runs = _rows(con, "SELECT task_id, ref FROM task_refs WHERE kind = 'run' ORDER BY task_id, ref")
+        # The commits for a task are the ones that name it and the ones made after a prompt that
+        # cites it, the same rule echtpy why task_<id> follows.
+        made = _rows(con, f"""
+            SELECT f.task_id, c.hash, c.short,
+                   CASE WHEN bool_or(f.by_commit) AND bool_or(f.by_prompt) THEN 'both'
+                        WHEN bool_or(f.by_commit) THEN 'commit' ELSE 'prompt' END AS via
+            FROM (SELECT task_id, ref AS hash, true AS by_commit, false AS by_prompt
+                    FROM task_refs WHERE kind = 'commit'
+                  UNION ALL
+                  SELECT x.task_id, c.hash, false, true
+                  {CITED_MADE_SQL}) f
+            JOIN commits c USING (hash)
+            GROUP BY f.task_id, c.hash, c.short, c.committed_at
+            ORDER BY f.task_id, c.committed_at, c.hash""")
     finally:
         con.close()
     out = []
     for r in rows:
-        mine = [x for x in refs if x["task_id"] == r["id"]]
         sentence = None if r["meeting_id"] is None else {
             "segment_id": r["segment_id"], "meeting_id": r["meeting_id"], "meeting_title": r["meeting_title"],
             "speaker": r["speaker"], "start_s": r["start_s"], "text": r["text"]}
         out.append({"id": r["id"], "title": r["title"], "created_at": _iso(r["created_at"]),
                     "segment_id": r["segment_id"], "sentence": sentence,
-                    "runs": [x["ref"] for x in mine if x["kind"] == "run"],
-                    "commits": [{"hash": x["ref"], "short": x["short"]} for x in mine if x["kind"] == "commit"]})
+                    "runs": [x["ref"] for x in runs if x["task_id"] == r["id"]],
+                    "commits": [{"hash": x["hash"], "short": x["short"], "via": x["via"]}
+                                for x in made if x["task_id"] == r["id"]]})
     return {"tasks": out}
 
 
@@ -307,5 +337,6 @@ def render_tasks(got: dict) -> str:
             f"[{clock(s['start_s'])}] {s['speaker']}: {s['text']}  ({s['meeting_title'] or s['meeting_id']})"
             if s else "(in no meeting in the store)"))
         lines.append("  prompts: " + (", ".join(t["runs"]) or "none"))
-        lines.append("  commits: " + (", ".join(c["short"] for c in t["commits"]) or "none"))
+        lines.append("  commits: " + (", ".join(c["short"] + (" (after a prompt)" if c["via"] == "prompt" else "")
+                                                for c in t["commits"]) or "none"))
     return "\n".join(lines)

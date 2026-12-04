@@ -67,8 +67,8 @@ def parser() -> argparse.ArgumentParser:
     m_show = m_sub.add_parser("show", help="print every turn of one meeting with its segment id")
     m_show.add_argument("meeting", metavar="ID_OR_PREFIX", help="a meeting id or the start of one")
     m_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print it as one JSON object")
-    t = sub.add_parser("tasks", help="list tasks with the sentence each came from and the prompts and commits "
-                                     "that name it, or add one")
+    t = sub.add_parser("tasks", help="list tasks with the sentence each came from, the prompts that name it "
+                                     "and the commits made for it, or add one")
     t.add_argument("--json", action="store_true", help="print the list as one JSON object")
     t_sub = t.add_subparsers(dest="tasks_command", metavar="<add>")
     t_add = t_sub.add_parser("add", help="make a task from one sentence of a meeting")

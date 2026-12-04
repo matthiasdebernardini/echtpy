@@ -203,8 +203,9 @@ def test_show_query_runs_in_relate(fx, capsys):
 def test_exact_edit_reasons_without_a_match():
     short = why.exact_edit(None, "  ) }", [{"first_ms": 0, "tool_calls": ["t"]}], 10)
     assert not short["found"] and "too short" in short["reason"]
-    later = [{"run_id": "r", "index": 1, "n": 1, "first_ms": 20, "last_ms": 20, "tool_calls": ["t"]}]
-    shell = why.exact_edit(None, "return total", later, 10)
+    # The run's first edit came in the second after the commit's (a commit covers its whole second).
+    later = [{"run_id": "r", "index": 1, "n": 1, "first_ms": 2000, "last_ms": 2000, "tool_calls": ["t"]}]
+    shell = why.exact_edit(None, "return total", later, 1000)
     assert not shell["found"] and "a shell command may have written it" in shell["reason"]
 
 
@@ -270,7 +271,7 @@ def test_error_hit(fx, capsys):
 def test_text_no_hit(fx, capsys):
     status, out, _ = run(fx, capsys, "zebra")
     assert status == 0
-    assert out == 'Text "zebra": nothing matched in prompts, commit messages or errors\n'
+    assert out == 'Text "zebra": nothing matched in prompts, commit messages, errors, meetings or tasks\n'
 
 
 def test_text_cap_is_five_newest_first(fx, capsys):
@@ -388,21 +389,148 @@ def test_missing_links_file_names_the_links_file(fx, capsys):
 def test_not_found_reason_reads_on_one_level(fx, capsys):
     _, out, _ = run(fx, capsys, "app.py:3")
     assert "     exact edit: not found: the session edited the file 1 time but none wrote this text" in out
-    reason = why.exact_edit(None, "return total", [{"first_ms": 20, "tool_calls": ["t"]}], 10)["reason"]
+    reason = why.exact_edit(None, "return total", [{"first_ms": 2000, "tool_calls": ["t"]}], 1000)["reason"]
     assert "(" not in reason
 
 
 def test_exact_edit_skips_calls_after_the_commit():
     con = duckdb.connect()
-    con.execute("CREATE TABLE tool_calls (id VARCHAR, tool_name VARCHAR, tool_input VARCHAR, started_at TIMESTAMP)")
+    con.execute("CREATE TABLE tool_calls (id VARCHAR, tool_name VARCHAR, tool_input VARCHAR, started_at TIMESTAMP, "
+                "success BOOLEAN)")
     wrote = json.dumps({"new_string": "    return total\n"})
-    con.execute("INSERT INTO tool_calls VALUES ('before', 'Edit', ?, make_timestamp(1000000)), "
+    con.execute("INSERT INTO tool_calls (id, tool_name, tool_input, started_at) VALUES ('before', 'Edit', ?, make_timestamp(1000000)), "
                 "('after', 'Write', ?, make_timestamp(3000000))", [wrote, wrote])
     src = why.Sources(project=None, engine="sql", con=con, g=None)
     edited = [{"run_id": "r", "index": 1, "n": 2, "first_ms": 1000, "last_ms": 3000,
                "tool_calls": ["before", "after"]}]
     e = why.exact_edit(src, "    return total", edited, 2000)
     assert e["found"] and e["tool_call_id"] == "before" and e["tool"] == "Edit"
+
+
+def edits_source(*new_strings: str) -> tuple[why.Sources, list[dict]]:
+    """A store whose only session made one Edit call per new_string, a second apart."""
+    con = duckdb.connect()
+    con.execute("CREATE TABLE tool_calls (id VARCHAR, tool_name VARCHAR, tool_input VARCHAR, started_at TIMESTAMP, "
+                "success BOOLEAN)")
+    ids = [f"t{i}" for i in range(len(new_strings))]
+    for i, s in enumerate(new_strings):
+        con.execute("INSERT INTO tool_calls (id, tool_name, tool_input, started_at) VALUES (?, 'Edit', ?, make_timestamp(?))",
+                    [ids[i], json.dumps({"old_string": "x", "new_string": s}), (i + 1) * 1_000_000])
+    edited = [{"run_id": "r", "index": 1, "n": len(ids), "first_ms": 1000, "last_ms": len(ids) * 1000,
+               "tool_calls": ids}]
+    return why.Sources(project=None, engine="sql", con=con, g=None), edited
+
+
+def test_a_whole_line_edit_wins_over_a_later_edit_of_a_piece_found_in_it():
+    # t0 wrote the line whole; t1, later, wrote a one-line text that also sits inside it (another call site).
+    src, edited = edits_source("def f(items):\n    total = compute_total(items)\n    return total\n",
+                               "compute_total(items)")
+    e = why.exact_edit(src, "    total = compute_total(items)", edited, 10_000)
+    assert e["found"] and e["tool_call_id"] == "t0"
+
+
+def test_exact_edit_finds_an_edit_that_wrote_part_of_the_line():
+    # The reported case: the Edit rewrote the start of the line and left its end.
+    line = 'import { addDays, dayDiff, isTimeZone, localDate } from "../../src/lib/time";'
+    src, edited = edits_source("import { addDays, dayDiff }", "import { addDays, dayDiff, isTimeZone, localDate }")
+    e = why.exact_edit(src, line, edited, 10_000)
+    assert e["found"] and e["tool_call_id"] == "t1"
+    # The first line of a longer text ends a file line; the last line of one starts a file line.
+    src, edited = edits_source("round_half_up(total, places=2)\n    return result\n")
+    assert why.exact_edit(src, "    result = round_half_up(total, places=2)", edited, 10_000)["found"]
+    src, edited = edits_source("def total(prices):\n    return sum(prices) / len(prices)")
+    assert why.exact_edit(src, "    return sum(prices) / len(prices)  # per item", edited, 10_000)["found"]
+    # A text of one line inside a longer line.
+    src, edited = edits_source("total([float(a) for a in sys.argv[1:]])")
+    assert why.exact_edit(src, '    print("shop", total([float(a) for a in sys.argv[1:]]))', edited, 10_000)["found"]
+    # A bracket or two words do not claim a line.
+    src, edited = edits_source(")", "return x", "foo(\n    ) }")
+    e = why.exact_edit(src, "    return x if x else foo(y) }", edited, 10_000)
+    assert not e["found"] and e["reason"] == "the session edited the file 3 times but none wrote this text"
+
+
+def test_a_fragment_needs_twelve_characters_and_half_the_line():
+    assert why.MIN_FRAGMENT == 12
+    line = "abcdefghijkl" + "m" * 12              # 24 non-space characters
+    assert why._wrote(line, "abcdefghijkl")          # 12, half the line
+    assert not why._wrote(line, "bcdefghijkl")       # 11
+    assert why._wrote(line, "m" * 12 + "\nx = 1")    # a first line of 12 that ends the line
+    assert not why._wrote(line, "x = 1\n" + "m" * 12)  # a last line must start the line, not end it
+    assert not why._wrote(line + "n", "abcdefghijkl")  # 12 of 25: under half
+    assert not why._wrote(line + "n", "x\nabcdefghijkl")  # a last line of 12 that starts it: under half
+    assert why._wrote("ab cd ef gh ij kl", "ab cd ef gh ij kl")  # the whole line, as before
+    assert why._wrote("  ) }", "  ) }")              # a whole line is not a fragment
+
+
+def test_a_fragment_keeps_its_own_indentation():
+    # An indented statement does not end an assignment.
+    line = "total = calculate_invoice_total(items)"
+    src, edited = edits_source("    calculate_invoice_total(items)\n    log_done()")
+    assert not why._wrote(line, "    calculate_invoice_total(items)\n    log_done()")
+    assert not why.exact_edit(src, line, edited, 10_000)["found"]
+    # A last line starts a file line only with its own indentation.
+    written = "    x = 1\n    return round_total(amount, currency)"
+    src, edited = edits_source(written)
+    assert not why._wrote("return round_total(amount, currency)  # legacy", written)
+    assert not why.exact_edit(src, "return round_total(amount, currency)  # legacy", edited, 10_000)["found"]
+    e = why.exact_edit(src, "    return round_total(amount, currency)  # legacy", edited, 10_000)
+    assert e["found"] and e["tool_call_id"] == "t0"
+    # The reported case still holds: a one-line text inside the longer import line.
+    line = 'import { addDays, dayDiff, isTimeZone, localDate } from "../../src/lib/time";'
+    src, edited = edits_source("import { addDays, dayDiff, isTimeZone, localDate }")
+    assert why.exact_edit(src, line, edited, 10_000)["found"]
+
+
+def edit_calls(*calls: tuple[str, bool | None, int]) -> tuple[why.Sources, list[dict]]:
+    """A store whose only session made one Edit call per (new_string, success, ms)."""
+    con = duckdb.connect()
+    con.execute("CREATE TABLE tool_calls (id VARCHAR, tool_name VARCHAR, tool_input VARCHAR, "
+                "started_at TIMESTAMP, success BOOLEAN)")
+    ids = [f"t{i}" for i in range(len(calls))]
+    for i, (s, ok, ms) in enumerate(calls):
+        con.execute("INSERT INTO tool_calls VALUES (?, 'Edit', ?, make_timestamp(?), ?)",
+                    [ids[i], json.dumps({"old_string": "x", "new_string": s}), ms * 1000, ok])
+    edited = [{"run_id": "r", "index": 1, "n": len(ids), "first_ms": min(c[2] for c in calls),
+               "last_ms": max(c[2] for c in calls), "tool_calls": ids}]
+    return why.Sources(project=None, engine="sql", con=con, g=None), edited
+
+
+def test_a_failed_edit_wrote_nothing():
+    line = "    total = compute_total(items)"
+    # t0 wrote the line and succeeded; t1, later, wrote it again and failed; t2 has no result.
+    src, edited = edit_calls((line, True, 1000), (line, False, 2000), ("unrelated = 1", None, 3000))
+    e = why.exact_edit(src, line, edited, 10_000)
+    assert e["found"] and e["tool_call_id"] == "t0"
+    # A call with no result (NULL) still counts.
+    src, edited = edit_calls((line, None, 1000), (line, False, 2000))
+    assert why.exact_edit(src, line, edited, 10_000)["tool_call_id"] == "t0"
+    # Only failed calls: the session made no edit-tool change.
+    src, edited = edit_calls((line, False, 1000))
+    e = why.exact_edit(src, line, edited, 10_000)
+    assert not e["found"] and "a shell command may have written it" in e["reason"]
+
+
+def test_the_miss_reason_counts_the_calls_considered():
+    # Of four calls: one failed and one came after the commit; two were considered.
+    src, edited = edit_calls(("a = 1", True, 1000), ("b = 2", None, 2000), ("c = 3", False, 3000),
+                             ("d = 4", True, 20_000))
+    e = why.exact_edit(src, "    total = compute_total(items)", edited, 10_000)
+    assert not e["found"] and e["reason"] == "the session edited the file 2 times but none wrote this text"
+
+
+def test_an_edit_in_the_commits_second_is_before_it():
+    # Git stamps the commit 10:00 (10_000 ms); the Edit ran 200 ms into that second, then the commit.
+    line = "    total = compute_total(items)"
+    src, edited = edit_calls((line, True, 10_200))
+    e = why.exact_edit(src, line, edited, 10_000)
+    assert e["found"] and e["tool_call_id"] == "t0"
+    # An edit in the following second came after the commit, as the run's first edit or a later one.
+    src, edited = edit_calls((line, True, 11_000))
+    e = why.exact_edit(src, line, edited, 10_000)
+    assert not e["found"] and "a shell command may have written it" in e["reason"]
+    src, edited = edit_calls(("a = 1", True, 9000), (line, True, 11_000))
+    e = why.exact_edit(src, line, edited, 10_000)
+    assert not e["found"] and e["reason"] == "the session edited the file 1 time but none wrote this text"
 
 
 # ---- errors -----------------------------------------------------------------------------

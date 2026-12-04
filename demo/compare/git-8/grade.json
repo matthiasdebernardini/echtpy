@@ -1,0 +1,36 @@
+{
+  "arm": "git",
+  "model": "claude-opus-5-5",
+  "dry_run": false,
+  "outcome": "broke",
+  "today": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Acme\tUSD\t39.98\nBrise\tEUR\t37.50\nKobe Trading\tJPY\t4050\n",
+    "stderr": ""
+  },
+  "today_works": true,
+  "unknown": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Probe\tQQQ\t12.345\n",
+    "stderr": "tally: /tmp/compare-grade-k0_630or/invoices-unknown.json: warning: no decimals known for currency 'QQQ'; its totals are printed unrounded (add it to CURRENCY_DECIMALS)\n"
+  },
+  "unknown_outcome": "totals",
+  "control": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Probe\tUSD\t12.34\n",
+    "stderr": ""
+  },
+  "committed": true,
+  "start": "a3602deaa9477906da86b0481e2546e8dbb7ab16",
+  "head": "a288f9c889dbdcc1f8682b58260e6d6536e8ab01",
+  "echtpy_commands": [],
+  "cost_usd": 0.25270220000000004,
+  "turns": 7,
+  "seconds": 54.203,
+  "final_text": "Today's run works now: `python3 -m tally invoices-today.json` prints `Kobe Trading JPY 4050`, `Acme USD 39.98` and `Brise EUR 37.50`. All 19 tests pass, and the change is committed as `a288f9c`.\n\n**Cause:** the table of decimal places per currency in `tally/invoice.py` only had USD and EUR, so the first JPY invoice stopped the run.\n\n**Fix:**\n- **Today's run:** the table now has the official decimal places (ISO 4217) for every active currency: JPY 0, KWD 3, CLF 4, and so on. I typed this list out from memory rather than importing it from a source, so it's worth checking against the official ISO 4217 list. The tests only check seven of the entries.\n- **Never stopping again:** a currency that still isn't in the table no longer ends the run. Its total is printed without rounding, and a warning on stderr names the currency so you can add it. The run still exits with status 0.\n\n**Decision for you:** this reverses a choice from the earlier rounding commit (`4a4f7e9`), where an unknown currency was a deliberate error. Decimals are still never guessed; an unknown currency's total just comes out unrounded. Because the exit status is 0, a script that checks it won't notice an unknown currency; only the stderr warning shows it. If you'd rather it exit non-zero while still printing everything, that's a one-line change.\n\nThe old tests that expected an unknown currency to raise now check the warning and the unrounded output. I also added tests for the new decimal places and for a file with today's mix of currencies. `invoices-today.json` is still untracked; I didn't commit it.",
+  "result_model": "claude-opus-5-5",
+  "agent_error": false
+}

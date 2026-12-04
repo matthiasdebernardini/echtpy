@@ -1,5 +1,6 @@
 """echtpy init: tell the project's coding agent where the memory is, keep the memory out of git,
-and put the error hook in the app."""
+and put the error hook in a Python app."""
+import subprocess
 from importlib import resources
 from pathlib import Path
 
@@ -9,32 +10,65 @@ START = "<!-- echtpy:start -->"
 END = "<!-- echtpy:end -->"
 
 # Every command here was run against a fixture store from the project root.
-BLOCK = """\
+_BLOCK = """\
 ## echtpy: this project's memory
 
 echtpy keeps every Claude Code session, prompt, tool call, commit and app error of this project, whole and linked, in `.echtpy/`.
 
 - Run `echtpy ingest` before asking it anything: it rebuilds the memory from the raw history in seconds and is safe to re-run.
-- `echtpy why <file:line | commit | error | "text">` walks from a line, a commit, an app error or a phrase back to the commit, the session and the prompts behind it. Add `--json` for the full ids.
+- `echtpy why <file:line | commit | error | "text">` walks from a line, a commit, an app error or a phrase back to the commit, the session and the prompts behind it. Add `--history` to a `file:line` for the line's earlier versions and the prompt behind each, and `--json` for the full ids.
+- Before you change or remove an error, a check or a limit that is already in the code, ask why it is there: `echtpy why <file:line>`, or `echtpy why error` for an error the app logged. If the answer goes back to a task or to something a client said, tell the user that before you change it.
+- Meetings and tasks: `echtpy meetings add FILE` keeps a meeting transcript (Superwhisper's JSON), `echtpy meetings show ID` prints its turns with their segment ids, and `echtpy tasks add --from SEGMENT_ID "title"` makes a task from one turn. Name the task id (like `task_1a2b3c4d`) in a prompt or in the commit message, and `why` walks on from the code to the task and the sentence that asked for it. `echtpy why task_1a2b3c4d` goes the other way, from the task to its prompts and commits, and `echtpy tasks` lists every task.
 - Tables are Parquet files in `.echtpy/tables/`. Query them from the project root with `duckdb -init .echtpy/views.sql`.
 - Links are one Relate file, `.echtpy/links.rl`. Query it read-only: `relate query --database .echtpy/links.rl --read-only "MATCH (c:Commit) RETURN count(c)"`.
-- Put `import echtpy_hook` at the app's entry point so every uncaught error, in any thread, is logged to `.echtpy-log/errors.jsonl`; where the app catches an error itself, and in the function a multiprocessing child runs, call `echtpy_hook.record(*sys.exc_info())` in that handler. Then `echtpy why error` explains the latest one.
-- `echtpy_hook.py` must stay at the project root, so the import works only with the root on `sys.path`: start the app from the root as `python -m package.module` or as a script at the root. For an entry script in a subdirectory, run it with `PYTHONPATH=.` from the root.
+HOOK_BULLETS
 - Change files with the Edit and Write tools, not with shell redirection (`cat > file`, `sed -i`): echtpy can then name the exact edit and the prompt behind a line. A shell command does not say which files it writes.
 - Never edit `.echtpy/` by hand: it is rebuilt from the transcripts, git history and error log.
 """
+
+_PYTHON_HOOK = """\
+- Put `import echtpy_hook` at the app's entry point so every uncaught error, in any thread, is logged to `.echtpy-log/errors.jsonl`; where the app catches an error itself, and in the function a multiprocessing child runs, call `echtpy_hook.record(*sys.exc_info())` in that handler. Then `echtpy why error` explains the latest one.
+- `echtpy_hook.py` must stay at the project root, so the import works only with the root on `sys.path`: start the app from the root as `python -m package.module` or as a script at the root. For an entry script in a subdirectory, run it with `PYTHONPATH=.` from the root.
+"""
+
+_NO_HOOK = """\
+- The error hook is for Python apps. This repo had no Python file when `echtpy init` ran, so `echtpy_hook.py` was left out and `echtpy why error` has nothing to explain. Run `echtpy init` again once the repo has Python code.
+"""
+
+# The block for a Python repo; block(python=False) swaps its two hook bullets for one.
+BLOCK = _BLOCK.replace("HOOK_BULLETS\n", _PYTHON_HOOK)
 
 IGNORED = [".echtpy/", ".echtpy-log/"]
 
 HOOK = "echtpy_hook.py"
 
-
-def block() -> str:
-    return f"{START}\n{BLOCK}{END}"
+LEFT_OUT = f"left out {HOOK}: no Python file in this repo (run echtpy init again once there is one)"
 
 
-def _claude_md(path: Path) -> str | None:
-    block_bytes = block().encode()
+def block(python: bool = True) -> str:
+    body = BLOCK if python else _BLOCK.replace("HOOK_BULLETS\n", _NO_HOOK)
+    return f"{START}\n{body}{END}"
+
+
+def is_python(repo: Path) -> bool:
+    """Whether the repo is a Python app, by the files git sees (tracked, or untracked and not
+    ignored): it is when it has a .py file or a pyproject.toml, or no file of its own yet (a new
+    project). CLAUDE.md and .gitignore are not its own, since init writes them, and neither are
+    echtpy's store and log, which git ignores only once init has run."""
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                             check=True, capture_output=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        # Not a git work tree, a tree git refuses to read, or no git: one line, as every user error.
+        said = getattr(e, "stderr", b"").decode(errors="replace").strip() or str(e)
+        raise SystemExit(f"echtpy: git cannot list the files of {repo}: {said.splitlines()[-1]}") from None
+    paths = [p for p in out.decode(errors="surrogateescape").split("\0")
+             if p and p not in ("CLAUDE.md", ".gitignore") and not p.startswith(tuple(IGNORED))]
+    return not paths or any(p.endswith(".py") or p.rsplit("/", 1)[-1] == "pyproject.toml" for p in paths)
+
+
+def _claude_md(path: Path, python: bool) -> str | None:
+    block_bytes = block(python).encode()
     if not path.exists():
         path.write_bytes(block_bytes + b"\n")
         return f"created {path.name} with the echtpy block"
@@ -91,7 +125,11 @@ def _hook(path: Path) -> str | None:
 
 def run(project: Project) -> list[str]:
     """Write the echtpy block into CLAUDE.md, ignore the store and log, and copy the error hook
-    to the repo root, where it finds the repo; one line per change."""
-    changes = [_claude_md(project.repo / "CLAUDE.md"), _gitignore(project.repo / ".gitignore"),
-               _hook(project.repo / HOOK)]
+    to the repo root, where it finds the repo; one line per change. A repo with no Python file
+    gets no hook and a block that says so, and every run then adds the line LEFT_OUT, a status
+    rather than a change."""
+    # Decided before anything is written, so the hook this run writes cannot count.
+    python = is_python(project.repo)
+    changes = [_claude_md(project.repo / "CLAUDE.md", python), _gitignore(project.repo / ".gitignore"),
+               _hook(project.repo / HOOK) if python else LEFT_OUT]
     return [c for c in changes if c]

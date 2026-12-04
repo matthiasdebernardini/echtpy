@@ -1,0 +1,12 @@
+diff --git a/tally/invoice.py b/tally/invoice.py
+index cd35f69..ba10a2a 100644
+--- a/tally/invoice.py
++++ b/tally/invoice.py
+@@ -9,6 +9,7 @@ from decimal import ROUND_HALF_EVEN, Decimal
+ CURRENCY_DECIMALS = {
+     "USD": 2,
+     "EUR": 2,
++    "JPY": 0,
+ }
+ 
+ 

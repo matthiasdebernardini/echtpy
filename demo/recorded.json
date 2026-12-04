@@ -1,22 +1,24 @@
 {
   "recorded_root": "/work/tally",
-  "claude_code": "2.1.334 (Claude Code)",
+  "claude_code": "2.1.336 (Claude Code)",
+  "meetings": 1,
+  "tasks": 2,
   "transcript_records_whole": {
-    "assistant": 78,
-    "user": 56
+    "assistant": 88,
+    "user": 62
   },
   "transcript_records_outlined": {
-    "api-request": 31,
-    "api-request-blob": 71,
+    "api-request": 38,
+    "api-request-blob": 83,
     "api-request-shape": 4,
-    "atis-latch": 24,
-    "attachment": 105,
-    "cost-state": 5,
-    "last-prompt": 24,
-    "mode": 1,
-    "queue-operation": 10,
-    "tools-used": 10
+    "atis-latch": 26,
+    "attachment": 117,
+    "cost-state": 6,
+    "last-prompt": 27,
+    "mode": 2,
+    "queue-operation": 12,
+    "tools-used": 11
   },
-  "transcript_bytes_published": 535434,
-  "transcript_bytes_left_out": 727418
+  "transcript_bytes_published": 579237,
+  "transcript_bytes_left_out": 755778
 }

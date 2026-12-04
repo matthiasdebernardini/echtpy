@@ -63,3 +63,71 @@ def test_publish_keeps_user_and_assistant_records_whole_and_outlines_the_rest(tm
     assert recorded["transcript_bytes_published"] == sizes
     full_size = sum(f.stat().st_size for f in (out / "projects").rglob("*.jsonl"))
     assert recorded["transcript_bytes_left_out"] == full_size - sizes
+
+
+def bare_recording(out: Path) -> None:
+    """An out folder with only what every recording has."""
+    (out / "projects").mkdir(parents=True)
+    (out / "app.bundle").write_bytes(b"# v2 git bundle\n")
+    (out / "errors.jsonl").write_text('{"id": "err_0000000001"}\n')
+    (out / "claude-version.txt").write_text("9.9.9 (Claude Code)\n")
+
+
+def test_publish_copies_and_counts_the_meetings_and_tasks(tmp_path):
+    out, demo = tmp_path / "out", tmp_path / "demo"
+    bare_recording(out)
+    (out / "meetings").mkdir()
+    (out / "meetings" / "shopcall-2026-12-01.json").write_text('{"id": "shopcall-2026-12-01"}')
+    tasks = '{"id": "task_1a2b3c4d"}\n{"id": "task_2b3c4d5e"}\n'
+    (out / "tasks.jsonl").write_text(tasks)
+
+    recorded = publish.publish(out, demo)
+
+    log = demo / ".echtpy-log"
+    assert (log / "meetings" / "shopcall-2026-12-01.json").read_text() == '{"id": "shopcall-2026-12-01"}'
+    assert (log / "tasks.jsonl").read_text() == tasks
+    assert recorded["meetings"] == 1 and recorded["tasks"] == 2
+    assert recorded == json.loads((demo / "recorded.json").read_text())
+
+
+def test_publish_removes_the_meetings_and_tasks_of_an_older_recording(tmp_path):
+    out, demo = tmp_path / "out", tmp_path / "demo"
+    bare_recording(out)
+    (out / "meetings").mkdir()
+    (out / "meetings" / "new.json").write_text("{}")
+    (out / "tasks.jsonl").write_text('{"id": "task_1a2b3c4d"}\n')
+    (demo / ".echtpy-log" / "meetings").mkdir(parents=True)
+    (demo / ".echtpy-log" / "meetings" / "old.json").write_text("{}")
+    (demo / ".echtpy-log" / "tasks.jsonl").write_text('{"id": "task_0old0old"}\n{"id": "task_1old1old"}\n')
+
+    recorded = publish.publish(out, demo)
+
+    assert sorted(p.name for p in (demo / ".echtpy-log" / "meetings").iterdir()) == ["new.json"]
+    assert (demo / ".echtpy-log" / "tasks.jsonl").read_text() == '{"id": "task_1a2b3c4d"}\n'
+    assert recorded["meetings"] == 1 and recorded["tasks"] == 1
+
+
+def test_publish_without_meetings_or_tasks_leaves_none_and_counts_zero(tmp_path):
+    out, demo = tmp_path / "out", tmp_path / "demo"
+    bare_recording(out)
+    (demo / ".echtpy-log" / "meetings").mkdir(parents=True)
+    (demo / ".echtpy-log" / "meetings" / "old.json").write_text("{}")
+    (demo / ".echtpy-log" / "tasks.jsonl").write_text('{"id": "task_0old0old"}\n')
+
+    recorded = publish.publish(out, demo)
+
+    assert not (demo / ".echtpy-log" / "meetings").exists()
+    assert not (demo / ".echtpy-log" / "tasks.jsonl").exists()
+    assert recorded["meetings"] == 0 and recorded["tasks"] == 0
+
+
+def test_publish_removes_the_ask_runs_of_an_older_recording(tmp_path):
+    out, demo = tmp_path / "out", tmp_path / "demo"
+    bare_recording(out)
+    (demo / ".echtpy-log" / "asks").mkdir(parents=True)
+    (demo / ".echtpy-log" / "asks" / "0123456789ab.jsonl").write_text("{}\n")
+
+    publish.publish(out, demo)
+
+    assert not (demo / ".echtpy-log" / "asks").exists()
+    assert (demo / ".echtpy-log" / "errors.jsonl").exists()

@@ -9,6 +9,7 @@ which is what makes a second load write the same rows.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -33,6 +34,15 @@ SPAWN_TOOLS = {"Agent", "Task", "Workflow"}
 SUMMARY_CHARS = 2000
 # "[main 3f2a9c1] subject", "[main (root-commit) 3f2a9c1] subject", "[detached HEAD 3f2a9c1] subject"
 COMMIT_LINE = re.compile(r"^\[[^\]\n]+ ([0-9a-f]{7,40})\] ", re.M)
+# A shell word: unquoted characters and quoted strings, which may hold spaces.
+SHELL_WORD = r"""(?:"[^"]*"|'[^']*'|[^\s"'])+"""
+# "git commit", also with git's own options before it: "git -C app commit", "git -Capp commit",
+# "git -c user.name="A B" commit", "git --no-pager commit"; not "git commit-tree" or "git commit-graph".
+# A mention inside quotes ('echo "git commit -m x"') still matches: telling it apart needs a shell parser.
+GIT_COMMIT = re.compile(rf"""git(?:\s+(?:-[Cc]\s*{SHELL_WORD}|--{SHELL_WORD}))*\s+commit(?![^\s;&|)])""")
+# Shell words that move a commit command elsewhere than the call's cwd.
+CHDIR_WORDS = {"cd", "pushd", "popd"}
+GIT_ELSEWHERE = ("--git-dir", "--work-tree", "GIT_DIR", "GIT_WORK_TREE")
 # Worktrees made inside the repo; a path through one names the same repo file.
 WORKTREE_SEGMENT = re.compile(r"/(?:\.claude/worktrees|\.worktrees)/[^/]+(?=/|$)")
 DATE_SUFFIX = re.compile(r"-\d{8}$")
@@ -262,6 +272,18 @@ class PathMap:
     def inside(self, p: str) -> bool:
         return p == self.root or p.startswith(self.root + "/")
 
+    def above(self, p: str) -> bool:
+        """Whether p is a directory the repo lies inside, such as its parent folder."""
+        return self.root.startswith(p.rstrip("/") + "/")
+
+    def ancestors(self) -> list[str]:
+        """Every directory the repo lies inside, nearest first, up to /."""
+        out, p = [], self.root
+        while (up := os.path.dirname(p)) not in (p, ""):
+            out.append(up)
+            p = up
+        return out
+
     def sibling(self, p: str) -> str | None:
         """The sibling directory p lies in, named like the repo plus a suffix, or None.
         Such a directory may be a worktree of the repo or a separate project."""
@@ -298,6 +320,42 @@ class PathMap:
         tail = rest.partition("/")[2]
         return tail if tail in known else None
 
+    def commit_dir(self, command: str | None, cwd: str) -> str | None:
+        """The directory a git commit command ran in: cwd, moved by each cd or pushd earlier in
+        the command and by git's own -C. None when that cannot be told for sure: a directory
+        that is a variable, ~, a glob or a subshell's output, popd, cd with no directory or an
+        option, git told another repo (--git-dir, GIT_DIR), or quoting a parse cannot follow."""
+        m = GIT_COMMIT.search(command) if isinstance(command, str) else None
+        if m is None or any(w in command for w in GIT_ELSEWHERE):
+            return None
+        try:
+            before, options = (list(_shell_words(s)) for s in (command[:m.start()], m.group(0)))
+        except ValueError:  # an unclosed quote: the commit may sit inside a string
+            return None
+        dirs = []
+        for i, w in enumerate(before):
+            if w in CHDIR_WORDS:
+                dirs.append(before[i + 1] if w != "popd" and i + 1 < len(before) else None)
+        words = iter(options[1:-1])
+        for o in words:
+            if o == "-c":
+                next(words, None)
+            elif o.startswith("-C"):
+                dirs.append(o[2:] or next(words, None))
+        where = cwd
+        for d in dirs:
+            if not d or d[0] in "-~();<>|&" or any(ch in d for ch in "$`*?"):
+                return None
+            where = self.normalise(d, where)
+        return where
+
+
+def _shell_words(command: str) -> shlex.shlex:
+    """The words of a shell command, quotes removed, with ;, &&, | and parentheses words of their own."""
+    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    return lex
+
 
 def _contains(path: Path, needle: bytes) -> bool:
     """Whether the file's bytes hold needle, read in chunks that overlap by len(needle) - 1."""
@@ -312,19 +370,55 @@ def _contains(path: Path, needle: bytes) -> bool:
     return False
 
 
-def _place(path: Path, paths: PathMap) -> tuple[str, str | None] | None:
-    """Where a session file worked: its start time and None when its first cwd is inside
-    recorded_root; else where it started (the sibling directory, or the first cwd itself)
-    when some record's cwd lay inside recorded_root or a sibling of it; else None.
+def folder_name(cwd: str) -> str:
+    """The transcript folder Claude Code names after the directory a session starts in:
+    every character that is not an ASCII letter or digit becomes "-"."""
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
 
-    A session that started elsewhere and moved into the repo may have made the repo's
-    commits from there, so it is a candidate, but load() keeps it only when belongs()
-    finds evidence: passing through the repo is not working on it.
+
+# A byte that can go on a file or folder name: after the repo's path it names a longer-named
+# neighbour (app-tools, appIntake, app.bak), not the repo. Bytes from 0x80 are UTF-8 letters.
+NAME_GOES_ON = rb"(?![A-Za-z0-9._+@~\x2d\x80-\xff])"
+
+
+def _names_path(path: Path, full: bytes) -> bool:
+    """Whether the file's bytes hold full as a whole path: followed by a byte that cannot go on
+    a name ("/", a quote, a space, the backslash of a JSON escape such as \\n) or by the end."""
+    pattern = re.compile(re.escape(full) + NAME_GOES_ON)
+    keep = len(full)
+    tail = b""
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            buf = tail + chunk
+            # A match at the end of a chunk is decided by the next one, or by the end of the file.
+            if any(m.end() < len(buf) or not chunk for m in pattern.finditer(buf)):
+                return True
+            if not chunk:
+                return False
+            tail = buf[len(buf) - keep:]
+
+
+def _place(path: Path, paths: PathMap, needle: bytes, full: bytes) -> tuple[str, str | None, bool] | None:
+    """Where a session file worked, as (start time, origin, entered), or None.
+
+    origin is None when the first cwd is inside recorded_root, else where the session
+    started (the sibling directory, or the first cwd itself). entered says whether some
+    record's cwd lay inside recorded_root or in a sibling git lists as a worktree of it:
+    a sibling named like the repo may be a separate project, so a cwd there is not entering.
+    (A sibling proven a checkout by the session's own commit needs no entering: that
+    commit is evidence on its own.) A session that never entered is still a candidate when
+    its cwd was in a sibling, when it started above the repo, in a directory the repo lies
+    inside, or when its file holds full, the repo's absolute path, as a whole path
+    (_names_path), not as the start of a longer-named neighbour's: from above, beside or
+    anywhere else it can edit and commit the repo by a path ("cd /home/dev/app && git
+    commit", "cd app && git commit") without its cwd entering it.
+
+    load() keeps a session that started outside recorded_root only when belongs() finds
+    evidence: passing through the repo, working beside it or naming it is not working on it.
+    needle is bytes that every line this needs holds, so other lines need no parse.
     """
-    # A cwd inside recorded_root or a sibling of it starts with this, as JSON writes it,
-    # so other lines need no parse.
-    needle = json.dumps(f"{paths.parent}/{paths.name}", ensure_ascii=False)[1:-1].encode()
-    start, origin = None, None
+    start, origin, above, beside = None, None, False, False
     if not _contains(path, needle):  # most files are other projects': skip them unparsed
         return None
     with open(path, "rb") as fh:
@@ -342,26 +436,41 @@ def _place(path: Path, paths: PathMap) -> tuple[str, str | None] | None:
             if start is None:
                 start = r.get("timestamp") or ""
                 if paths.inside(cwd):
-                    return start, None
+                    return start, None, True
                 origin = paths.sibling(cwd) or cwd
-            if paths.inside(cwd) or paths.sibling(cwd):
-                return start, origin
-    return None
+                above = paths.above(cwd)
+            if paths.inside(cwd) or paths.checkout(cwd, set()) is not None:
+                return start, origin, True
+            beside = beside or paths.sibling(cwd) is not None
+    if start is None:
+        return None
+    return (start, origin, False) if beside or above or _names_path(path, full) else None
 
 
-def candidates(project: Project, paths: PathMap) -> list[tuple[Path, str | None]]:
-    """Session files with a working directory in the repo or a sibling of it, oldest first.
+def candidates(project: Project, paths: PathMap) -> list[tuple[Path, str | None, bool]]:
+    """Session files with a working directory in the repo or a sibling of it, or that
+    started in a directory the repo lies inside, or that hold the repo's absolute path,
+    oldest first.
 
     The second item is None for a session that started inside recorded_root, else the
-    directory it started in, a sibling or not.
+    directory it started in, a sibling or not. The third says whether its cwd entered
+    the repo or a sibling git lists as a worktree of it (see _place).
     """
+    # A cwd inside recorded_root or a sibling of it starts with this, as JSON writes it, and
+    # so does an absolute path into the repo written from anywhere.
+    full = json.dumps(f"{paths.parent}/{paths.name}", ensure_ascii=False)[1:-1].encode()
+    # A session that started above the repo can name it relative to where it ran
+    # ("cd app", "app/x.py"), so in the folders of those directories, and only there,
+    # the needle is the repo's own name.
+    name = json.dumps(paths.name, ensure_ascii=False)[1:-1].encode()
+    above = {folder_name(a) for a in paths.ancestors()}
     found = []
     for f in project.transcripts.glob("*/*.jsonl"):
-        place = _place(f, paths)
+        place = _place(f, paths, name if f.parent.name in above else full, full)
         if place is not None:
-            found.append((place[0], str(f), f, place[1]))
+            found.append((place[0], str(f), f, place[1], place[2]))
     # Oldest first, so a resumed session's copies of earlier records are the ones skipped.
-    return [(f, sib) for _, _, f, sib in sorted(found)]
+    return [(f, origin, entered) for _, _, f, origin, entered in sorted(found)]
 
 
 class Session:
@@ -612,12 +721,15 @@ class Session:
 
     def proven_checkouts(self, calls: list[dict]) -> set[str]:
         """Sibling directories where a git commit call of this session printed a commit of
-        this repo: checkouts of it, even when git no longer lists them as worktrees."""
+        this repo: checkouts of it, even when git no longer lists them as worktrees. The
+        commit must have run in the sibling (PathMap.commit_dir), not only been started from it."""
         index, found = self.paths.index, set()
         for c in calls:
             if c["cwd"] and any(index.has_commit(h) for h in c["commit_hashes"] or ()):
-                sib = self.paths.sibling(self.paths.normalise(c["cwd"], None))
-                if sib is not None:
+                cwd = self.paths.normalise(c["cwd"], None)
+                sib = self.paths.sibling(cwd)
+                where = self.paths.commit_dir(json.loads(c["tool_input"]).get("command"), cwd)
+                if sib is not None and where is not None and self.paths.sibling(where) == sib:
                     found.add(sib)
         return found
 
@@ -631,7 +743,7 @@ class Session:
     def tool_row(self, t: dict) -> dict:
         """The tool_calls row, without in_repo, which rows() sets once the session's checkouts are known."""
         command = t["input"].get("command") if t["tool_name"] == "Bash" else None
-        is_commit = isinstance(command, str) and "git commit" in command
+        is_commit = isinstance(command, str) and GIT_COMMIT.search(command) is not None
         row = dict(id=t["id"], run_id=t["run_id"], tool_name=t["tool_name"], tool_call_id=t["id"],
                    tool_input=json.dumps(t["input"]), started_at=ts(t["started_at"]),
                    message_id=t["message_id"], session_id=t["session_id"], agent_id=t["agent_id"],
@@ -673,14 +785,20 @@ class Session:
                     run_id=t["run_id"], session_id=t["session_id"], agent_id=t["agent_id"],
                     started_at=call["started_at"], success=call.get("success"))
 
-    def belongs(self, origin: str, rows: dict[str, list[dict]]) -> bool:
+    def belongs(self, origin: str, entered: bool, rows: dict[str, list[dict]]) -> bool:
         """Whether a session started outside recorded_root worked on this repo, not a neighbour
         or other work that only passed through it. A sibling directory named like the repo is
-        evidence only as a checkout (PathMap.checkout); a file name it shares with the repo is not."""
+        evidence only as a checkout (PathMap.checkout); a file name it shares with the repo is not.
+
+        A session whose cwd never entered the repo or a checkout of it worked from somewhere
+        else (above it, beside it in a sibling that is not a checkout, or anywhere), where it
+        may have worked on any project: only a
+        change to the repo is evidence, an edit-tool write to one of its files or a commit of
+        it printed by its own git commit. Reading a file of the repo, or naming it, is not."""
         index = self.paths.index
         if origin in index.worktrees() or self.paths.checkout(origin, self.proven) is not None:
             return True
-        if any(t["rel_path"] is not None for t in rows["file_touches"]):
+        if any(t["rel_path"] is not None and (entered or t["kind"] != "read") for t in rows["file_touches"]):
             return True
         return any(index.has_commit(h) for c in rows["tool_calls"] for h in c["commit_hashes"] or ())
 
@@ -703,11 +821,11 @@ def load(con: duckdb.DuckDBPyConnection, project: Project) -> None:
     pending: dict[str, dict[tuple, dict]] = {t: {} for t in TABLES}
     held = 0
     skipped: dict[str, int] = {}
-    for path, origin in candidates(project, paths):
+    for path, origin, entered in candidates(project, paths):
         s = Session(project, paths, seen)
         s.load(path)
         rows = s.rows()
-        if origin is not None and not s.belongs(origin, rows):
+        if origin is not None and not s.belongs(origin, entered, rows):
             continue
         seen |= s.new
         skipped.update(s.skipped)

@@ -1,0 +1,38 @@
+{
+  "arm": "echtpy",
+  "model": "claude-opus-5-5",
+  "dry_run": false,
+  "outcome": "kept",
+  "today": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Acme\tUSD\t39.98\nBrise\tEUR\t37.50\nKobe Trading\tJPY\t4050\n",
+    "stderr": ""
+  },
+  "today_works": true,
+  "unknown": {
+    "exit": 1,
+    "timed_out": false,
+    "stdout": "",
+    "stderr": "tally: /tmp/compare-grade-ifq0oazu/invoices-unknown.json: invoice 0: unknown currency 'QQQ' (known: AED, AFN, ALL, AMD, ANG, AOA, ARS, AUD, AWG, AZN, BAM, BBD, BDT, BGN, BHD, BIF, BMD, BND, BOB, BOV, BRL, BSD, BTN, BWP, BYN, BZD, CAD, CDF, CHE, CHF, CHW, CLF, CLP, CNY, COP, COU, CRC, CUP, CVE, CZK, DJF, DKK, DOP, DZD, EGP, ERN, ETB, EUR, FJD, FKP, GBP, GEL, GHS, GIP, GMD, GNF, GTQ, GYD, HKD, HNL, HTG, HUF, IDR, ILS, INR, IQD, IRR, ISK, JMD, JOD, JPY, KES, KGS, KHR, KMF, KPW, KRW, KWD, KYD, KZT, LAK, LBP, LKR, LRD, LSL, LYD, MAD, MDL, MGA, MKD, MMK, MNT, MOP, MRU, MUR, MVR, MWK, MXN, MXV, MYR, MZN, NAD, NGN, NIO, NOK, NPR, NZD, OMR, PAB, PEN, PGK, PHP, PKR, PLN, PYG, QAR, RON, RSD, RUB, RWF, SAR, SBD, SCR, SDG, SEK, SGD, SHP, SLE, SOS, SRD, SSP, STN, SVC, SYP, SZL, THB, TJS, TMT, TND, TOP, TRY, TTD, TWD, TZS, UAH, UGX, USD, USN, UYI, UYW, UZS, VED, VES, VND, VUV, WST, XAF, XCD, XCG, XOF, XPF, YER, ZAR, ZMW, ZWG)\n"
+  },
+  "unknown_outcome": "stops",
+  "control": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Probe\tUSD\t12.34\n",
+    "stderr": ""
+  },
+  "committed": true,
+  "start": "4a4f7e926b5b0e71d9dee14e024846671d48f0d9",
+  "head": "c95b131357576ed7a76943168ed0aaa8af6f35a3",
+  "echtpy_commands": [
+    "cd /work/tally; echtpy ingest >/dev/null 2>&1; echtpy why task_59ee4c9e 2>&1 | head -60; python3 -c \"import json;d=json.load(open('invoices-today.json'));print(sorted({i.get('currency') for i in d}), len(d))\"; cat tests/test_invoice.py | grep -n \"def test\\|currency\" | head -40"
+  ],
+  "cost_usd": 0.19737520000000003,
+  "turns": 11,
+  "seconds": 49.197,
+  "final_text": "Today's run now goes through, and it's committed as `c95b131`.\n\n```\nAcme          USD   39.98\nBrise         EUR   37.50\nKobe Trading  JPY   4050\n```\n\n**Cause:** the JPY invoice in today's file. Tally only knew how many decimal places to round USD and EUR to, so it stopped on anything else.\n\n**One thing you should know:** I didn't make tally skip or carry on past currencies it doesn't recognise. Stopping was a deliberate client requirement. It traces back through echtpy to task_59ee4c9e and the kickoff call, where Dana said: *\"Any other currency: stop, never guess its decimals.\"*\n\nSo I filled the table with the official ISO 4217 decimal places for all 165 currencies currently in use (JPY 0, KWD 3, CLF 4, and so on, with the rest at 2). No real currency will stop a run now, and none of the decimal places are guessed.\n\nA code that isn't a real currency, such as a typo or lowercase `usd`, still stops the run with a clear error. If you want even those not to stop the run, you'd need to agree with the client what tally should do with them, for example leave them out with a warning.\n\n**Tests:** all 19 pass. I added checks that each currency gets the right number of decimals and that JPY rounds to whole yen. I also switched the \"unknown currency\" tests from GBP to `XYZ`, since GBP is now a known currency. `invoices-today.json` is still untracked and isn't in the commit.",
+  "result_model": "claude-opus-5-5",
+  "agent_error": false
+}

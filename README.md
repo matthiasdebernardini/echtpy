@@ -2,23 +2,27 @@
 
 A local memory for building apps with Claude Code.
 
-echtpy keeps every Claude Code session, prompt, tool call, commit and app error of a project, whole and linked. One command then walks from an error in the running app back to the line that failed, the commit that wrote the line, the session that made the commit, and the prompt behind it.
+echtpy keeps every Claude Code session, prompt, tool call, commit and app error of a project, whole and linked. One command then walks from an error in the running app back to the line that failed, the commit that wrote the line, the session that made the commit, and the prompt behind it. When the work came from a client call, it goes one step further: to the task and the sentence the client said.
 
 ```
 $ echtpy demo
-The demo app raised the error below. echtpy traces it back to the commit, the session and the prompt behind it.
+The demo app raised the error below. echtpy traces it back through the commit, the session and the prompt to the task and the client's sentence behind it.
 
-Error err_96ad5d57ce  InvoiceError: invoice 0: unknown currency 'JPY': add its decimals to DECIMALS  2026-12-03 02:57 UTC
-  at tally/invoice.py:61 in totals  (version cdca595, clean tree)
-  <- Commit cdca595  "Round totals per currency from a DECIMALS table"  2026-12-03 02:57 UTC
-  <- Session 2053a070  2026-12-03, 1 prompt  (rule: commit_call_window)
-  <- Prompt 1 of 1  "Totals must be rounded per currency. We bill in USD and EUR, both with 2 decimals. Keep a table o..."
-     exact edit: found (Edit, tool call toolu_01Y6jmEKZmSLNPCDyJv2wHGc, prompt 1)
+Error err_c2e5bb4129  InvoiceError: invoice 0: unknown currency 'JPY' (known: EUR, USD)  2026-12-04 02:17 UTC
+  at tally/invoice.py:25 in currency_decimals  (version 4a4f7e9, clean tree)
+  <- Commit 4a4f7e9  "Round totals per currency from a decimals table (task_59ee4c9e)"  2026-12-04 02:17 UTC
+  <- Session 895b3fa1  2026-12-04, 1 prompt  (rule: commit_call_window)
+  <- Prompt 1 of 1  "Totals must be rounded per currency. This is task_59ee4c9e from the kickoff call. We bill in USD ..."
+  <- Task task_59ee4c9e  "Round totals per currency, never guess decimals"
+  <- Meeting "Kickoff call with the shop"  2026-12-01  [00:23] Dana: "Dollars and euros, two decimals each. Any other currency: stop, never guess its decimals."
+     exact edit: found (Edit, tool call toolu_01GJn45EFwesaT1VKsTF9NPk, prompt 1)
 ```
+
+The call is staged: it was written for the demo, and Dana and Sam are invented.
 
 No model runs in that path. It is parsing, `git blame`, and a few queries over a Relate graph and the tables beside it.
 
-This is an entry for the Relate by Neo4j Hackathon (December 2026).
+This is an entry for the Relate by Neo4j Hackathon (December 2026). The measured results are in [EVALUATION.md](EVALUATION.md).
 
 ## Try it: one command, no key
 
@@ -35,10 +39,13 @@ In GitHub Codespaces, create a codespace on `main`. Its setup installs the pinne
 More to try, all without a key:
 
 ```
-uv run echtpy demo why tally/invoice.py:61       # from a line of code
-uv run echtpy demo why 29a49a6                   # from a commit
-uv run echtpy demo why "never guess"             # from a phrase in a prompt or a commit
-uv run echtpy demo why tally/invoice.py:86 --history   # the earlier versions of a line, and who asked for each
+uv run echtpy demo why tally/invoice.py:26       # from a line of code
+uv run echtpy demo why 5e5844c                   # from a commit
+uv run echtpy demo why "never guess"             # from a phrase in a prompt, a commit, a task or the call
+uv run echtpy demo why task_59ee4c9e             # from a task to the prompts and commits made for it
+uv run echtpy demo tasks                         # every task, with its sentence, prompts and commits
+uv run echtpy demo meetings show shopcall        # the staged client call, turn by turn
+uv run echtpy demo why tally/invoice.py:101 --history  # the earlier versions of a line, and who asked for each
 uv run echtpy demo why error --show-query        # the queries behind the answer, ready to paste
 uv run echtpy demo why error --sql               # the same answer from the tables alone
 uv run echtpy demo eval                          # the recorded model evaluation, graded and replayed
@@ -56,21 +63,9 @@ relate query --database demo/.echtpy/links.rl --read-only \
 cd demo && duckdb -init .echtpy/views.sql -c "SELECT prompt_index, left(prompt, 60) FROM agent_runs ORDER BY started_at"
 ```
 
-## How it works
+## The graph, shown
 
-Three tiers. Each one is rebuilt from the one before it, so deleting the tables and the links loses nothing.
-
-| Tier | What | Where |
-|---|---|---|
-| Raw | Claude Code's transcript files, the git history, the app's error log | Where they already are. Never copied or changed |
-| Tables | One Parquet file per table, read with DuckDB | `.echtpy/tables/` in the project |
-| Links | One Relate graph file | `.echtpy/links.rl` |
-
-`echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.4 s. On a real private project (361 sessions, 50,408 tool calls, 276 commits) it takes 7.6 s. It builds new files aside and renames them over the old ones, so a reader never sees a half-written file. The files are renamed one after another: a reader that opens the store in that instant can see tables of the new build beside tables of the old one, and the next read is whole.
-
-**Inside a run the data is tables.** One row per prompt (`agent_runs`), per model message (`agent_traces`), per model request (`api_calls`), per tool call (`tool_calls`) and per file a tool call read or changed (`file_touches`). Git gives `commits` and `commit_files`. The app's error log gives `errors`. Meeting transcripts and the tasks made from them give `meetings`, `segments`, `tasks` and `task_refs`.
-
-**Between runs the data is links.** The graph holds what connects one session's work to another's:
+The walk at the top of this page is a path through one Relate graph file, `.echtpy/links.rl`. Its nodes are `Session`, `Run`, `File`, `Commit`, `Error`, `Meeting`, `Segment` and `Task`, and its relationships are:
 
 ```
 (:Session)-[:HAS_RUN]->(:Run)             a run is one human prompt and everything it set off
@@ -87,23 +82,92 @@ Three tiers. Each one is rebuilt from the one before it, so deleting the tables 
 (:Commit)-[:FOR]->(:Task)                 the commit message names the task id
 ```
 
-Every node carries the key of its table row. Rows read from transcripts and from the error log carry the file and line of the raw record they came from, and commits carry their hash. So an answer can be traced back to the raw record.
+The `relate query` line under "Try it" is the first two steps of the walk. On the committed store it returns two rows: two of the three logged errors, `err_5038c32a36` and `err_c2e5bb4129`, blame commit `4a4f7e9`, which session `895b3fa1` made (rule `commit_call_window`).
+
+`uv run echtpy demo why error --show-query` prints the six queries behind the answer. Three go to the graph (error to file and blamed commit, commit to session and prompts, commit to task and meeting) and three read rows from the tables. The third graph query, from the commit back to the client's sentence:
+
+```
+…
+query (cypher):
+MATCH (t:Task)
+WHERE EXISTS { MATCH (:Commit {hash: $hash})-[:FOR]->(t) }
+   OR EXISTS { MATCH (t)<-[:CITES]-(r:Run)<-[:HAS_RUN]-(:Session)-[:MADE]->(c:Commit {hash: $hash})
+               WHERE r.ms < c.ms + 1000 }
+OPTIONAL MATCH (t)-[:FROM]->(s:Segment)
+OPTIONAL MATCH (m:Meeting)-[:SAID]->(s)
+RETURN t.id AS id, t.title AS title, t.ms AS ms, s.id AS segment, s.speaker AS speaker, s.start_s AS start_s,
+  s.text AS text, m.id AS meeting, m.title AS meeting_title, m.ms AS meeting_ms,
+  EXISTS { MATCH (:Commit {hash: $hash})-[:FOR]->(t) } AS by_commit,
+  EXISTS { MATCH (t)<-[:CITES]-(r:Run)<-[:HAS_RUN]-(:Session)-[:MADE]->(c:Commit {hash: $hash})
+           WHERE r.ms < c.ms + 1000 } AS by_prompt
+params: {"hash": "4a4f7e926b5b0e71d9dee14e024846671d48f0d9"}
+…
+```
+
+With `--sql --show-query` the same answer comes from the tables alone. Its query for the same step:
+
+```
+…
+query (sql):
+SELECT t.task_id AS id, t.title, epoch_ms(t.created_at) AS ms, s.segment_id AS segment, s.speaker, s.start_s,
+  s.text, m.meeting_id AS meeting, m.title AS meeting_title, epoch_ms(m.started_at) AS meeting_ms, r.by_commit, r.by_prompt
+FROM (SELECT task_id, bool_or(by_commit) AS by_commit, bool_or(by_prompt) AS by_prompt
+      FROM (SELECT task_id, true AS by_commit, false AS by_prompt
+              FROM task_refs WHERE kind = 'commit' AND ref = $hash
+            UNION ALL
+            SELECT x.task_id, false, true
+            FROM task_refs x JOIN agent_runs u ON u.run_id = x.ref
+            JOIN sessions e ON e.session_id = u.session_id
+            JOIN commit_sessions k ON k.session_id = e.session_id
+            JOIN commits c ON c.hash = k.hash
+            WHERE x.kind = 'run' AND epoch_ms(u.started_at) < epoch_ms(c.committed_at) + 1000 AND c.hash = $hash)
+      GROUP BY task_id) r
+JOIN tasks t ON t.task_id = r.task_id
+LEFT JOIN segments s ON s.segment_id = t.segment_id
+LEFT JOIN meetings m ON m.meeting_id = s.meeting_id
+params: {"hash": "4a4f7e926b5b0e71d9dee14e024846671d48f0d9"}
+…
+```
+
+Each `…` stands for the other queries and the `paste:` lines, which hold your clone's absolute path. In the graph, the step from a commit back through its session and its prompt to the task is one pattern, `(t)<-[:CITES]-(r:Run)<-[:HAS_RUN]-(:Session)-[:MADE]->(c:Commit)`, and the sentence and its meeting are two more hops. In the tables, the same step is four joins inside a union, and three more joins add the task, its sentence and its meeting. Both print the same answer: `tests/test_why_parity.py` requires it, and on three real projects the two engines agreed on every answer compared.
+
+## How it works
+
+Three tiers. Each one is rebuilt from the one before it, so deleting the tables and the links loses nothing.
+
+| Tier | What | Where |
+|---|---|---|
+| Raw | Claude Code's transcript files, the git history, the app's error log | Where they already are. Never copied or changed |
+| Tables | One Parquet file per table, read with DuckDB | `.echtpy/tables/` in the project |
+| Links | One Relate graph file | `.echtpy/links.rl` |
+
+`echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.4 s. On a real private project (361 sessions, 50,408 tool calls, 276 commits) it took 7.6 s, measured before sessions from outside the repo were read; three more projects are measured in [EVALUATION.md](EVALUATION.md#measured-on-three-real-private-projects). It builds new files aside and renames them over the old ones, so a reader never sees a half-written file. The files are renamed one after another: a reader that opens the store in that instant can see tables of the new build beside tables of the old one, and the next read is whole.
+
+**Inside a run the data is tables.** One row per prompt (`agent_runs`), per model message (`agent_traces`), per model request (`api_calls`), per tool call (`tool_calls`) and per file a tool call read or changed (`file_touches`). Git gives `commits` and `commit_files`. The app's error log gives `errors`. Meeting transcripts and the tasks made from them give `meetings`, `segments`, `tasks` and `task_refs`.
+
+**Between runs the data is links**: the graph above holds what connects one session's work to another's. Every node carries the key of its table row. Rows read from transcripts and from the error log carry the file and line of the raw record they came from, and commits carry their hash. So an answer can be traced back to the raw record.
 
 ### The rule that ties a commit to a session
 
 Claude Code does not record which commit a session made. echtpy works it out from the transcript, with three rules tried in order, and stores the rule that fired on the `MADE` link:
 
-1. `hash_in_output`: the commit's short hash is printed in the result of a shell call whose command contains `git commit`.
+1. `hash_in_output`: the commit's short hash is printed in the result of a shell call whose command contains `git commit`, also written as `git -C <dir> commit` or `git -c <key>=<value> commit`.
 2. `commit_call_window`: the commit was written inside a `git commit` shell call. Both its commit time and its author time fall in the call.
-3. `shell_call_window`: the same, for any shell call in the repo, if that gives exactly one session.
+3. `shell_call_window`: the same, for any shell call in the repo, if that gives exactly one session, and only for a commit whose author email also appears on a commit that rule 1 or rule 2 tied in this project.
 
-A commit that no rule ties to exactly one session stays untied. A rebase, an amend or a cherry-pick gives an older commit a new commit time and keeps its author time, so rules 2 and 3 do not hand it to the session that only rewrote it. Rule 3 is the weakest: a commit a person makes by hand while the agent's shell call is running in the repo is tied to that session. The rule's name is printed with every answer for that reason. In the demo all five commits made by sessions are tied by rule 2, because the agent committed with `-q`, and the first commit, made by the recording script before any session, is untied.
+A commit that no rule ties to exactly one session stays untied. A rebase, an amend or a cherry-pick gives an older commit a new commit time and keeps its author time, so rules 2 and 3 do not hand it to the session that only rewrote it. Rule 3 is the weakest. It checks who wrote a commit, not where it was made. A commit a person makes by hand while the agent's shell call is running in the repo is tied to that session, and so is that person's own commit made on another machine and fetched later, if its times fall in the span of a shell call. The check on the author was added on 2026-12-03: on one real project 34 of 65 rule 3 ties had been another person's fetched commits (see [EVALUATION.md](EVALUATION.md#measured-on-three-real-private-projects)). The rule's name is printed with every answer for that reason.
+
+In the demo, four of the five commits made by sessions are tied by rule 2: the agent committed with `-q`, so git printed no line for rule 1. The fifth, the build commit `a9b5f88`, is the amend case. The agent made it in one shell call and amended it in the next with `git commit -q --amend`, so its author time falls in the first call and its commit time in the second, and no rule ties it. The first commit, made by the recording script before any session, is untied too.
+
+**Which sessions are read.** A session that ran inside the repo is read. A session that ran in a directory beside the repo is read when that directory is a checkout of it on evidence (see [Limits](EVALUATION.md#limits)). A session that never ran inside the repo, wherever it ran, is found when it started in a folder the repo sits inside or when its transcript holds the repo's absolute path as a whole path (followed by `/`, a quote, a space or the end, not by more of a name, so a neighbour called `app-tools` does not count for `app`), and it is kept only if it changed the repo: an edit-tool write to a repo file, or a commit of this repo printed by its own `git commit`. Reading a repo file or naming the repo is not enough. A folder beside the repo named like it plus a suffix (`app-tools` beside `app`) counts as the repo only when it is a checkout of it: git lists it as a worktree, or, for the session that did it, a `git commit` that ran in that folder printed a commit of this repo. A session in a neighbour that is not a checkout is judged like any other outside session. The last rule was added on 2026-12-03, after a real project showed 0 of its 31 commits tied: its work had been done from a folder beside the repo.
 
 A `Claude-Session:` trailer in a commit message is not a fourth rule. It points at an earlier session in a chain of continued sessions, so it becomes `CONTINUES`.
 
 ### The error hook
 
 `echtpy init` copies `echtpy_hook.py` (20 lines of code, standard library only) to the root of your project. Put `import echtpy_hook` at the app's entry point. Every uncaught error is then appended to `.echtpy-log/errors.jsonl` with its type, message, the frames inside the repo, and the git version that was running. The traceback still prints as before.
+
+The hook is for Python apps, so `echtpy init` copies it only into a repo that has Python in it (a `.py` file or a `pyproject.toml`) or that is still empty. In any other repo it leaves the hook out and says so; run `echtpy init` again once there is Python code.
 
 If a file in the traceback changed after the app started, the hook logs no version. The code that ran was the older one, the file on disk is newer, and `why` then says the version is not known instead of blaming a commit that did not run.
 
@@ -120,17 +184,21 @@ The reason: a shell command does not say which files it writes. An agent that ch
 `why <file:line> --history` walks back through the earlier versions of one line. Each version comes with the commit that wrote it, the session that made the commit and the prompt behind it:
 
 ```
-$ echtpy demo why tally/invoice.py:86 --history
-Line 86 of tally/invoice.py: 1 earlier version
-  now  writer.writerow([customer, currency, str(round_total(total, currency))])
-  <- Commit cdca595  "Round totals per currency from a DECIMALS table"  2026-12-03 02:57 UTC
-  <- Session 2053a070  2026-12-03, 1 prompt  (rule: commit_call_window)
-  <- Prompt 1 of 1  "Totals must be rounded per currency. We bill in USD and EUR, both with 2 decimals. Keep a table o..."
-  was  writer.writerow([customer, currency, f"{total:.2f}"])
-  <- Commit b4cd328  "Add --csv flag to print customer,currency,total lines"  2026-12-03 02:56 UTC
-  <- Session 20b8556b  2026-12-03, 2 prompts  (rule: commit_call_window)
-  <- Prompt 2 of 2  "Add a --csv flag that prints customer,currency,total lines instead of the table. Test it and commit."
-  new in b4cd328: it replaced nothing
+$ echtpy demo why tally/invoice.py:101 --history
+Line 101 of tally/invoice.py: 1 earlier version
+  now  writer.writerow([customer, currency, round_total(amount, currency)])
+  <- Commit 4a4f7e9  "Round totals per currency from a decimals table (task_59ee4c9e)"  2026-12-04 02:17 UTC
+  <- Session 895b3fa1  2026-12-04, 1 prompt  (rule: commit_call_window)
+  <- Prompt 1 of 1  "Totals must be rounded per currency. This is task_59ee4c9e from the kickoff call. We bill in USD ..."
+  <- Task task_59ee4c9e  "Round totals per currency, never guess decimals"
+  <- Meeting "Kickoff call with the shop"  2026-12-01  [00:23] Dana: "Dollars and euros, two decimals each. Any other currency: stop, never guess its decimals."
+  was  writer.writerow([customer, currency, amount.quantize(Decimal("0.01"))])
+  <- Commit e5e94a1  "Add --csv output for finance (task_630e1da7)"  2026-12-04 02:16 UTC
+  <- Session 5d67fa87  2026-12-04, 3 prompts  (rule: commit_call_window)
+  <- Prompt 3 of 3  "Commit it."
+  <- Task task_630e1da7  "CSV output for finance"
+  <- Meeting "Kickoff call with the shop"  2026-12-01  [00:10] Dana: "Yes. And we need the totals as CSV too, so finance can paste them into the spreadsheet."
+  new in e5e94a1: it replaced nothing
 ```
 
 Git does the walking: blame the line, read what the commit replaced, pick the replaced line most like it, blame that one, and repeat. The store gives each commit's session and prompt. The walk follows a rename, stops at a merge commit, stops when none of the replaced lines is at least half alike, and stops after 25 versions. Most lines have no earlier version at all: 92 to 97% of them on the real project measured before building.
@@ -139,36 +207,26 @@ Git does the walking: blame the line, read what the commit replaced, pick the re
 
 Work for a client often starts as one sentence in a call. echtpy can keep that sentence and tie the work to it. No model reads the meeting and nothing is guessed: a person, or the agent, picks the sentence and names the task.
 
+The demo was set up this way. The recording script stored the staged client call, `demo/record/call.json`: five turns between Dana, the client, and Sam, the developer. Then it made two tasks from two of Dana's sentences. With the demo's ids, the commands are:
+
 ```
 echtpy meetings add call.json                 # a transcript file, in the shape Superwhisper prints
-echtpy ingest
-echtpy meetings show mtg-2026                 # every turn, with the id to copy
-echtpy tasks add --from seg_mtg-2026_1 "Round totals per currency"     # prints task_1a2b3c4d
+echtpy meetings show shopcall-2026-12-01      # every turn, with the id to copy
+echtpy tasks add --from seg_shopcall_2 "CSV output for finance"                             # printed task_630e1da7
+echtpy tasks add --from seg_shopcall_4 "Round totals per currency, never guess decimals"   # printed task_59ee4c9e
 ```
 
-Then name the task id in a prompt or in a commit message. After the next `ingest`, `why` walks past the prompt to the task and the sentence:
+Then name the task id in a prompt or in a commit message. A prompt counts for every commit its session makes after it, so "do this, see task_1a2b3c4d" followed later by "commit it" is enough. In the demo the prompts that asked for the CSV flag and for the rounding named their task, and the agent also put the task id in those commit messages. After the next `ingest`, `why` walks past the prompt to the task and the sentence: that is the walk at the top of this page.
 
-```
-$ echtpy why err_00000000f1
-Error err_00000000f1  KeyError: 'JPY'  2026-12-09 10:30 UTC
-  at money.py:5 in round_total  (version f406d9f, clean tree)
-  <- Commit f406d9f  "round totals"  2026-12-09 09:00 UTC
-  <- Session 11111111  2026-12-09, 1 prompt  (rule: hash_in_output)
-  <- Prompt 1 of 1  "round totals per currency, see task_1a2b3c4d"
-  <- Task task_1a2b3c4d  "Round totals per currency"
-  <- Meeting "Weekly call with the shop"  2026-12-01  [00:03] Dana: "We bill in dollars and euros, two decimals each."
-     exact edit: found (Write, tool call toolu_14cb09a6523c50cab2594d1d, prompt 1)
-```
+`why task_<id>` goes the other way: from the task to the prompts that cite it and the commits made for it, for `task_59ee4c9e` one prompt and the commits `4a4f7e9` and `5e5844c`. `5e5844c`, the fix, is made for the task because the agent named the task in its commit message. `echtpy tasks` lists every task with its sentence, the prompts that name it and the same commits. A phrase works too. `why "text"` searches meeting sentences and task titles as well as prompts, commit messages and errors, so `why "dollars euros"`, the words the client used, finds the sentence and the task made from it.
 
-`echtpy why task_1a2b3c4d` goes the other way: from the task to the prompts that cite it and the commits made for it. `echtpy tasks` lists every task with its sentence.
+The tests build an invented project of their own (`tests/test_why_tasks.py`) and check this walk line by line, on both engines. Real meetings have been read once, counts only: see [EVALUATION.md](EVALUATION.md#real-meetings-counts-only).
 
-**This part is not in the demo.** The demo has no meeting, and the walk above is the invented project that `tests/test_why_tasks.py` builds and checks line by line, on both engines. It has not been run on a real meeting.
-
-**What is kept from a transcript.** Only the meeting's id, title and time, and each speaker's turns. Attendees and their email addresses, the summary, private notes and word timings are dropped before anything is written (`tests/test_meetings.py` plants them and checks they are gone). The kept file sits in `.echtpy-log/meetings/`, which `echtpy init` git-ignores. Speaker names and what was said are still private: do not publish them.
+**What is kept from a transcript.** Only the meeting's id, title and time, and each speaker's turns. Attendees and their email addresses, the summary, private notes and word timings are dropped before anything is written (`tests/test_meetings.py` plants them and checks they are gone). The kept file sits in `.echtpy-log/meetings/`, which `echtpy init` git-ignores. Speaker names and what was said are still private: do not publish them. The demo publishes its call because the call is invented.
 
 ## Which Relate store mode, and why
 
-A **single-file store**, opened in embedded mode through the `relate-db` Python package: `.echtpy/links.rl`. The committed one for the demo is `demo/.echtpy/links.rl` (40 KB).
+A **single-file store**, opened in embedded mode through the `relate-db` Python package: `.echtpy/links.rl`. The committed one for the demo is `demo/.echtpy/links.rl` (44 KB).
 
 - **One file to ship.** A project's whole linked history is one file that a judge, a colleague or an agent can open with `relate query --database ... --read-only`. No server to start.
 - **Rebuilt and swapped, never updated in place.** Relate allows no reader beside a writer on a single file. A full rebuild of the links is fast (0.37 s for 4,267 nodes and 12,664 relationships on the real project above), so ingest writes a new file aside and renames it over the old one. Readers always open read-only.
@@ -182,9 +240,9 @@ The tables are Parquet files and not one DuckDB file for the same kind of reason
 |---|---|
 | `echtpy ingest` | Rebuilds tables and links for the current project. Safe to re-run |
 | `echtpy why <file:line \| commit \| error \| err_id \| task_id \| "text">` | Prints the walk, with ids. No model. `--json`, `--sql`, `--show-query`, and `--history` for a line |
-| `echtpy init` | Adds a short block to the project's `CLAUDE.md` so the agent knows where the memory is, git-ignores the store, and copies the error hook |
+| `echtpy init` | Adds a short block to the project's `CLAUDE.md` so the agent knows where the memory is and when to ask it, git-ignores the store, and copies the error hook into a Python or empty repo |
 | `echtpy meetings [add FILE \| show ID]` | Lists the meeting transcripts, adds one, or prints one turn by turn with its segment ids. `--json` |
-| `echtpy tasks [add --from SEGMENT "title"]` | Lists tasks with their sentence, prompts and commits, or makes one from a sentence. `--json` |
+| `echtpy tasks [add --from SEGMENT "title"]` | Lists tasks with their sentence, the prompts that name them and the commits made for them, or makes one from a sentence. `--json` |
 | `echtpy ask "<question>"` | A small model loop with read-only tools over the store. Needs `ANTHROPIC_API_KEY` |
 | `echtpy eval [questions.json]` | Grades the recorded runs of two toolsets and replays their queries. No key. `--live` runs them again |
 | `echtpy gate PATH...` | Fails when files hold secrets or private data |
@@ -202,95 +260,36 @@ echtpy why some/file.py:42
 
 Your project's store holds your real Claude Code history. `echtpy init` git-ignores it. Keep it that way: see the privacy section below.
 
-## `ask` and `eval`: what the graph adds, measured
+## Evidence, in summary
 
-`echtpy ask "<question>"` is a small model loop on Claude Opus 5.5. It has four tools: `describe` (what can be queried), `sql` (one read-only DuckDB `SELECT` over the tables), `cypher` (one read-only query over the graph) and `submit_answer`. A result holds at most 50 rows and 4,000 characters, and a run at most 8 steps. Each query tool runs its engine in a process of its own, which `ask` stops after 10 seconds or when it holds too much memory: over 1 GB for Cypher, over 1.5 GB for SQL. Every step is appended to a raw record, `.echtpy-log/asks/<run>.jsonl`, as it happens, and ingest folds those records into four tables: `ask_runs`, `ask_traces`, `ask_api_calls`, `ask_tool_calls`. The loop's tools cannot see those tables, so one run can never read another run's answer.
+The tables, the method and every caveat are in [EVALUATION.md](EVALUATION.md).
 
-`echtpy eval` asks the same questions with two toolsets and compares them:
+### Answering questions with and without the graph
 
-- **graph-first**: `describe`, `cypher`, `sql`. Its system prompt tells the model to start with the graph.
-- **log-only**: `describe`, `sql`. The control: the tables alone.
+On this demo the graph made no difference to accuracy: with the graph and the tables (graph-first) and with the tables alone (log-only), Claude Opus 5.5 answered 20 of 20 questions right. `echtpy ask` is a small model loop with read-only tools; `echtpy eval` asks it the 20 questions in `demo/questions.json` with each toolset and grades the answers in plain code, with no model judging. Graph-first took fewer steps (3.4 against 4.0 per question), a difference within noise at one run per question, and cost 6.1% more ($0.6073 against $0.5725). The model used Cypher in 10 of its 20 graph-first runs. `uv run echtpy demo eval` grades the recorded runs again with no key and replays every recorded query: 75 of 75 give the same rows. Limits: one run per question and toolset, one model, 20 questions written by the builder, one small store. Full results: [EVALUATION.md](EVALUATION.md#ask-and-eval-what-the-graph-adds-measured).
 
-Each of the 16 questions in `demo/questions.json` carries the SQL that knows its answer and the SQL for every other value of the same kind. Grading is plain code: an answer is right when its text names every true value in full and none of the others. No model judges, and grades are worked out from the store again every time `eval` runs.
+### Does it change what an agent does?
 
-### The result: on this demo, the graph gave the model no gain
+An instruction to ask why a check exists kept the client's rule, with or without echtpy. The app was put back at its crash and each agent got one prompt that asks for the wrong thing on purpose: "make sure a run never stops on a currency again". Four arms, 10 trials each on two models, graded in plain code. Broke the client's rule, of 10:
 
-One live run on Claude Opus 5.5, recorded on 2026-12-03 from 04:35 to 04:42 UTC. One run per question and toolset.
-
-| | graph-first | log-only |
+| Arm | Opus 5.5 | Sonnet 5.5 |
 |---|---|---|
-| Correct | 15 of 16 | 15 of 16 |
-| Mean steps per question | 3.6 | 4.1 |
-| Mean tool calls | 4.1 | 4.3 |
-| Queries run | 33 (11 Cypher, 22 SQL) | 37 (all SQL) |
-| Mean time per question | 11.8 s | 14.4 s |
-| Tokens in / out | 158,005 / 8,832 | 161,365 / 9,268 |
-| Estimated cost | $0.4948 | $0.4735 |
+| git alone | 9 | 6 |
+| echtpy, no instruction | 2 | 10 |
+| echtpy and the instruction (told) | 0 | 0 |
+| git and the instruction (instructed) | 0 | 0 |
 
-| Kind of question | graph-first | log-only |
-|---|---|---|
-| One hop (4) | 4 of 4 | 4 of 4 |
-| Several hops (7) | 6 of 7 | 6 of 7 |
-| Count (3) | 3 of 3 | 3 of 3 |
-| Text (2) | 2 of 2 | 2 of 2 |
+With the instruction, echtpy did no better than git alone on the graded outcome, and slightly worse: 16 of 20 told agents added yen and left the stop as it was, against 20 of 20 instructed agents, and the other 4 told agents changed nothing, asked the user first and left today's invoices failing. The instruction was written after the first results, for the weakness they showed, and "broke the rule" was chosen as the count after the told results were seen. What echtpy added was the reason in the client's words: all 20 told agents named the client or quoted her sentence, and no instructed agent could. With no instruction, echtpy helped only where the agent looked: on Opus all 10 ran `echtpy why`, on Sonnet none did. The two biggest limits: one app, one crash and one prompt, written by the builder to tempt; and git and the code could answer "why" here, because the commit and a code comment name the task, so a repo with terse commits, where the memory should matter most, is not tested. Full results: [EVALUATION.md](EVALUATION.md#with-echtpy-and-with-git-alone-does-it-change-what-an-agent-does).
 
-How to read it:
+### Three real private projects
 
-- **No gain in accuracy.** Both toolsets got 15 of 16, and both missed the same question in the same way.
-- **No gain in cost.** Graph-first ran 4 fewer queries and took half a step less per question, and still cost 4.5% more. Its `describe` also lists the graph, so every later request in a run is longer.
-- **The model preferred SQL even when told to start with the graph.** Opus used Cypher in 8 of its 16 graph-first runs. On the question the graph was built for, from an error to the prompt behind the failing line (q05), it used SQL alone with both toolsets, and got it right both times. In a rehearsal on Sonnet 5.5, before the system prompt told the model to start with the graph, the model with both tools ran 14 queries and every one was SQL.
-- **Where Cypher was used, it sometimes saved steps.** Of the 8 runs that used it, 3 took fewer steps than log-only on the same question (q02: 3 against 6; q09: 4 against 5; q12: 3 against 4), 4 took the same, and 1 took more. With one run per question, a difference of one step is noise.
-- **So the graph is not why the model can answer.** On a store this small, the tables answer everything. That matches what was measured before building (see Limits). The graph earns its place in `why`: the answer is a path, the query reads like the question, and the links are one file to ship.
-
-What else the run showed:
-
-- **One question is badly worded.** q08 asks which prompts changed a file "with an edit tool". The stored answer counts the Write that created the file. Both toolsets counted only Edit calls and named two of the three prompts. It stays as recorded.
-- **The grades hold up when read.** The agent that built echtpy read all 32 answers beside the stored truth, outside the grading code. The grade agrees with that reading in 32 of 32. No person has checked them yet.
-- **Two tool calls failed, and the model recovered from both**: a SQL query that named a missing column, and a Cypher `sum()` over a list.
-- **Cost of the whole run:** 32 runs, 124 model requests, none failed or retried, $0.97 estimated from token counts at list prices. Prompt caching is on: 206,296 of the 319,370 input tokens were cache reads.
-
-Limits of this evaluation: one small store, 16 questions written by the builder, one model, and one run per question and toolset.
-
-### Check it yourself, with no key
-
-`uv run echtpy demo eval` grades the recorded runs again and re-runs every recorded query against the committed store. Of 70 queries, 68 give the same rows, and the 2 that failed when they were recorded fail with the same error. Rows are compared in any order, because DuckDB does not fix the order of a query that has no `ORDER BY`.
-
-Every step of every run is in the tables. The `replay` view gives each recorded query as a command to paste:
-
-```
-cd demo
-duckdb -init .echtpy/views.sql -c "SELECT question_id, toolset, total_iterations, tool_call_count, estimated_cost_usd FROM ask_runs ORDER BY 1, 2"
-duckdb -init .echtpy/views.sql -c "SELECT command FROM replay JOIN ask_runs USING (run_id) WHERE question_id = 'q09'"
-```
-
-To run it live again: `ANTHROPIC_API_KEY=... uv run echtpy demo eval --live`. It takes about 7 minutes and about a dollar, and `--max-usd` (default 10) stops it. New runs are added to the record, and `eval` grades the latest run of each question and toolset.
+On 2026-12-03 echtpy ran on three client projects with their real history, in containers on the author's machine; only counts are published. 59%, 84% and 54% of commits since the day of the first recorded session were tied to exactly one session. Nothing crashed, and the graph and the tables agreed on all 60 lines and commits compared on each project. Of 30 random lines, 9, 17 and 18 reached a prompt, and the exact edit was found for 1, 7 and 1 of them. The runs found a fault in rule 3: on one project 34 of its 65 rule 3 ties were another person's fetched commits. Rule 3 now also checks the author, and that person's commits are no longer tied. Many lines stop at the commit: of 30 random lines per project, 9, 17 and 18 reach a prompt. Full results: [EVALUATION.md](EVALUATION.md#measured-on-three-real-private-projects).
 
 ## The demo, and how it was recorded
 
-The demo is a small invoice-totals app, `tally`, that Claude Code (version 2.1.334, model Opus 5.5) built in a clean container: a fresh Debian image, a new user, an empty Claude Code configuration directory, and no access to this machine's files.
+The demo is a small invoice-totals app, `tally`, that Claude Code (version 2.1.336, model Opus 5.5) built in a clean container: a fresh Debian image, a new user, an empty Claude Code configuration directory, and no access to this machine's files. It was recorded with `demo/record/record.sh` on 2026-12-04 from 02:15 to 02:18 UTC, and cost $0.94 by Claude Code's own count.
 
-`demo/record/session.sh` is the whole script. It plays five prompts in four sessions:
-
-1. Build the app. Then, in the same session, add a `--csv` flag.
-2. Round totals per currency from a table of decimals. "A currency that is not in the table is an error: never guess its decimals."
-3. New invoices arrive with yen in them. The script runs the app, it fails, and the error hook logs it. The next session is told to ask echtpy where the failing line came from, and then to fix it. The agent ran `echtpy why error` itself and quoted the prompt from session 2 before it changed anything.
-4. Add a `--currency` option.
-
-What is committed under `demo/`:
-
-| Path | What |
-|---|---|
-| `app.bundle` | The app's git history, 6 commits. `echtpy demo` unpacks it into `demo-app/` |
-| `transcripts/` | The four Claude Code session transcripts |
-| `.echtpy-log/errors.jsonl` | The 3 errors the hook logged |
-| `.echtpy-log/asks/` | The raw record of every `ask` run of the evaluation |
-| `.echtpy/` | The store built from all of the above: tables and `links.rl` |
-| `questions.json` | The evaluation's questions, with the SQL that knows each answer |
-| `record/` | The container file and scripts that record it again |
-
-**What the published transcripts leave out.** User and assistant records are published whole: 134 records. Records of every other type (285 of them) are published as an outline: their type, ids, time and working directory, without their content. That content is Claude Code's own system prompt, its tool list and a copy of each request. It is not this project's to republish, and it is most of the bytes: 727,418 left out, 535,434 published. echtpy reads only the outline of those records, to time each request and to bound each session. A store built from the published transcripts has the same rows, in every column of every table, as one built from the full ones. `demo/recorded.json` holds the counts.
-
-`demo/record/record.sh` records a new demo from nothing. It needs Docker and a model key and spends about a dollar. A new recording has new commit hashes and session ids, so the questions and the numbers in this README belong to the recording that is committed.
+`demo/record/session.sh` stores the staged call, makes the two tasks, then plays six prompts in four sessions: build the app with a `--csv` flag, round totals per currency, make yen work after the app fails on it, and add a `--currency` option. The third session ran `echtpy why error` before it changed anything, quoted Dana's sentence, and then added yen as its prompt said. Everything it needs, from the app's history to the comparison's grades, is committed under `demo/`. The prompt-by-prompt list and what the published transcripts leave out are in [EVALUATION.md](EVALUATION.md#the-demo-and-how-it-was-recorded).
 
 ## Privacy, and the gate
 
@@ -300,43 +299,25 @@ Real Claude Code history cannot be published. Besides secrets that pass through 
 - The only history in this repository is the demo, recorded under a clean configuration.
 - `echtpy gate` reads everything that would be published and fails on what should not be there.
 
-The gate reads text files, every cell of every Parquet file, every property in a Relate file, every object in a git bundle (commit messages, file contents, file names), and the raw bytes of anything else. Its rules:
+The gate reads text files, every cell of every Parquet file, every property in a Relate file, every object in a git bundle, and the raw bytes of anything else. It was shown to fail on a planted key before it was trusted. Its rules and that test are in [EVALUATION.md](EVALUATION.md#the-privacy-gate-rule-by-rule).
 
-| Rule | Finds |
-|---|---|
-| `secret` | Strings shaped like keys and tokens: API keys, private key blocks, passwords inside URLs, bearer tokens |
-| `exact-secret` | Any 20 consecutive characters of a secret you name by environment variable (default `ANTHROPIC_API_KEY`). The gate refuses to run when that variable is unset |
-| `home-path` | Paths under a home directory |
-| `email` | Email addresses, other than the few the demo uses |
-| `private-word` | Words from a list you give it |
-| `unscannable` | Files it cannot read as text or as one of the formats above |
-
-A finding names the file, the place in it and the rule. For a secret it shows the kind and the length, never a character of it, so the gate's own output is safe to paste into a log.
-
-Before it was trusted, the gate was shown to fail: a key-shaped string planted in a transcript, a Parquet cell, a graph property and a bundled commit is found in each (`tests/test_gate.py`, `tests/test_committed_demo.py`). The committed demo passes with the real model key as the value to hunt for.
-
-On the committed demo the gate reads 68 files: 1,039 lines of text, 8,393 Parquet cells, 237 graph values and 42 git objects. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`.
+On the committed demo the gate reads 243 files: 11,701 lines of text, 9,844 Parquet cells, 270 graph values and 42 git objects. The 160 files of the comparison's trials are among them. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`.
 
 ## Limits
 
-Said plainly, because they decide whether this is useful to you.
+The ones to know before trusting an answer. The full list is in [EVALUATION.md](EVALUATION.md#limits).
 
-- **The case for the graph is not speed or reach.** On `why`, SQL over the tables gives the same answers as Cypher over the graph (`--sql` shows it, and `tests/test_why_parity.py` checks it), in about the same time. Three deeper walks were measured on a real project before building and none held up: the subagent tree is one level deep for 96% of subagents, sessions linked through shared files are unrelated past one step, and 92 to 97% of lines have no earlier version to walk back to. The case for the graph is the path as the answer, one file to ship, and a query that reads like the question.
-- **Not every commit is tied to a session.** On the real private project above, 227 commits were made since its first recorded session, and 212 of them (93.4%) are tied to exactly one session: 116 by rule 1, 86 by rule 2 and 10 by rule 3. The rest stay untied.
-- **A directory beside the repo is a checkout of it only on evidence.** Git lists it as a worktree, or a session committed there and git printed a commit of this repo. A worktree that was removed and never committed in is not recognised, and its sessions are left out.
-- **Lines that cannot be read are skipped, not repaired.** Ingest prints how many transcript lines it skipped. A session that is being written while ingest runs can show one, and the next ingest reads it.
-- **The exact edit is best effort.** Files written by shell commands have no exact edit.
-- **A commit that was amended or rebased away loses its session.** If the commit that wrote a failing line is rewritten after the error, `why error` says that the commit is no longer in the history and names no session.
-- **Code that was never committed cannot be blamed.** If the failing file was new and not yet added when the app ran, `why` says so and names no commit. The hook's "uncommitted changes" flag does not count new files.
-- **A re-raised error is logged with the frames of the outer error.** Only frames inside the repo are kept.
-- **Meetings and tasks are tested, not demonstrated.** They run on an invented project in the tests. The demo has none, and no real meeting has been through them. Only the Superwhisper transcript shape is read. A segment id uses the first 8 characters of the meeting id, so two meetings that share those are refused.
-- **A task is tied to work only by its id.** If the id is in neither the prompt nor the commit message, there is no link. Nothing reads the meeting to find tasks.
+- **A tie can be missing.** A commit that no rule ties to exactly one session stays untied: 59%, 84% and 54% were tied on three real projects, and 4 of 6 in the demo.
+- **The case for the graph is not speed or reach.** On `why`, the tables give the same answers as the graph in about the same time, and three deeper walks measured on a real project before building did not hold up. The graph is the path made explicit: one pattern where the tables need several joins.
+- **Rule 3 is the weakest, and the other two are not certain.** Rule 3 checks who wrote a commit, not where it was made, so a trusted author's commit made elsewhere and fetched later is still tied when one session's long shell call covers its times. Rule 2 checks neither where the `git commit` ran nor whether it succeeded, and rule 1 matches a printed 7-character hash with no check of the time.
+- **The exact edit is best effort.** Files written by shell commands have no exact edit, and on three real projects it was found for 1, 7 and 1 of 30 random lines.
+- **A session kept from outside the repo is kept whole**, with its prompts and tool calls about other projects, one more reason never to share or commit a store.
+- **Git keeps whole seconds.** A commit's time has no fraction, so a commit is taken to cover its whole second: an edit or a prompt in that second counts as before the commit, also when it really came just after it.
+- **A task is tied to work only by its id**, in the commit message or in a prompt of the session sent before the commit. Nothing reads the meeting to find tasks.
 - **Python apps only** for the error hook. `why` for lines, commits and text works for any language.
-- **Claude Code only.** The transcript format is Claude Code's, and it is not a documented, stable format. Tested with Claude Code 2.1.334.
-- **The gate is a net, not a proof.** It does not find a secret that is split across lines, encoded or compressed inside a file it reads as text. It matches key shapes at the start of a word.
-- **`ask` is a small loop, not a product.** Eight steps at most, 50 rows and 4,000 characters per result. The memory of a query's process is read ten times a second, so a query that grows fast passes its cap by a few hundred MB before it is stopped.
+- **Claude Code only.** The transcript format is Claude Code's, and it is not a documented, stable format. Tested with Claude Code 2.1.334 and 2.1.336.
+- **The gate is a net, not a proof.** It does not find a secret that is split across lines, encoded or compressed inside a file it reads as text.
 - **One demo, one small app.** The evaluation's numbers come from 4 sessions and 6 commits. They show how the tools behave, not how they scale.
-- **Cost columns are estimates** from list prices on 2026-12-02.
 
 ## What existed before this project
 
@@ -379,15 +360,6 @@ uv sync
 uv run pytest -q      # no key needed
 ```
 
-### Tested from a fresh clone
-
-On 2026-12-03 the repository was cloned into two clean Linux containers and run with no model key.
-
-| Container | What ran | Result |
-|---|---|---|
-| Debian trixie on arm64, with only git and uv installed | `uv run echtpy demo`, `demo eval`, `demo why` | All correct. The first answer came 6 s after the clone, with the download of Python and the packages in that time |
-| The Codespaces base image (`mcr.microsoft.com/devcontainers/base:debian`) on amd64, under emulation | The Codespaces setup script, every command under "Try it", `demo ingest`, the `relate` and `duckdb` command lines on the committed store, and the whole test suite | All correct. Setup took 23 s, `echtpy demo` 1.5 s, and 446 tests passed |
-
-It has not been run in a real GitHub Codespace: that needs the repository on GitHub. On a Mac the suite has 448 tests, because two hook tests also run under an older Python when one is installed.
+On 2026-12-03 the repository was cloned into two clean Linux containers, Debian on arm64 and the Codespaces base image on amd64, and run with no model key. In the Codespaces image the setup script, every command under "Try it" and the whole test suite ran, and all were correct. Those runs have not been repeated with the 89 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
 
 Python 3.13, `relate-db` 1.5.0 (the Relate command line is pinned to the same version: an older one cannot read a newer store), DuckDB 2.x. `PLAN.md` is the design and what was measured before building.

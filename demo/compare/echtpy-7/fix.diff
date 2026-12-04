@@ -1,0 +1,172 @@
+diff --git a/tally/__main__.py b/tally/__main__.py
+index 7337881..1c318db 100644
+--- a/tally/__main__.py
++++ b/tally/__main__.py
+@@ -5,7 +5,8 @@ import argparse
+ import json
+ import sys
+ 
+-from tally.invoice import InvoiceError, format_csv, format_totals, load, totals
++from tally.invoice import (InvoiceError, currency_decimals, format_csv, format_totals, load, split_known,
++                           totals)
+ 
+ 
+ def main(argv=None):
+@@ -20,12 +21,22 @@ def main(argv=None):
+         echtpy_hook.record(*sys.exc_info())
+         print(f"tally: {args.file}: {e}", file=sys.stderr)
+         return 1
++    known, unknown = split_known(result)
+     if args.csv:
+-        sys.stdout.write(format_csv(result))
++        sys.stdout.write(format_csv(known))
+     else:
+-        for line in format_totals(result):
++        for line in format_totals(known):
+             print(line)
+-    return 0
++    # A currency with no entry in CURRENCY_DECIMALS never stops the run, but its totals are
++    # withheld rather than rounded with guessed decimals (task_59ee4c9e).
++    for customer, currency in sorted(unknown):
++        try:
++            currency_decimals(currency, f"customer {customer!r}")
++        except InvoiceError as e:
++            echtpy_hook.record(*sys.exc_info())
++            print(f"tally: {args.file}: {e}; total left out, add its decimals to CURRENCY_DECIMALS",
++                  file=sys.stderr)
++    return 2 if unknown else 0
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tally/invoice.py b/tally/invoice.py
+index cd35f69..7477363 100644
+--- a/tally/invoice.py
++++ b/tally/invoice.py
+@@ -5,10 +5,12 @@ import json
+ from decimal import ROUND_HALF_EVEN, Decimal
+ 
+ # Decimal places each billing currency is rounded to (task_59ee4c9e). A currency
+-# missing here is an error: add it with its real decimals, never guess them.
++# missing here is never rounded: add it with its real decimals, never guess them.
++# A run with such a currency still prints every other total (see split_known).
+ CURRENCY_DECIMALS = {
+     "USD": 2,
+     "EUR": 2,
++    "JPY": 0,  # ISO 4217 minor unit: the yen has no decimals
+ }
+ 
+ 
+@@ -73,12 +75,22 @@ def totals(invoices):
+         for field in ("customer", "currency"):
+             if not isinstance(invoice.get(field), str) or not invoice[field]:
+                 raise InvoiceError(f"{where}: {field} must be a non-empty string")
+-        currency_decimals(invoice["currency"], where)  # reject an unknown currency up front
+         key = (invoice["customer"], invoice["currency"])
+         result[key] = result.get(key, Decimal(0)) + invoice_total(invoice, where)
+     return result
+ 
+ 
++def split_known(result):
++    """Split totals into (known, unknown) by whether CURRENCY_DECIMALS has the currency.
++
++    Unknown totals must not be rounded or printed as if final: their decimals are not known.
++    """
++    known, unknown = {}, {}
++    for key, amount in result.items():
++        (known if key[1] in CURRENCY_DECIMALS else unknown)[key] = amount
++    return known, unknown
++
++
+ def load(path):
+     """Read a JSON list of invoices from a file."""
+     with open(path, encoding="utf-8") as f:
+diff --git a/tests/test_invoice.py b/tests/test_invoice.py
+index a22f0be..1fe6a6c 100644
+--- a/tests/test_invoice.py
++++ b/tests/test_invoice.py
+@@ -9,7 +9,7 @@ from unittest import mock
+ 
+ from tally.__main__ import main
+ from tally.invoice import (CURRENCY_DECIMALS, InvoiceError, format_csv, format_totals, invoice_total,
+-                           round_total, totals)
++                           round_total, split_known, totals)
+ 
+ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ 
+@@ -59,10 +59,15 @@ class TotalsTest(unittest.TestCase):
+         with self.assertRaises(InvoiceError):
+             totals({"customer": "A"})
+ 
+-    def test_unknown_currency_raises(self):
+-        for currency in ("GBP", "usd"):  # case matters too: no guessing
+-            with self.subTest(currency=currency), self.assertRaisesRegex(InvoiceError, "invoice 0: unknown currency"):
+-                totals([{"customer": "A", "currency": currency, "lines": []}])
++    def test_split_known_sets_unknown_currencies_apart(self):
++        result = totals([
++            {"customer": "A", "currency": "USD", "lines": [{"qty": 1, "unit_price": 1}]},
++            {"customer": "A", "currency": "GBP", "lines": [{"qty": 1, "unit_price": 2}]},
++            {"customer": "B", "currency": "usd", "lines": [{"qty": 1, "unit_price": 3}]},  # case matters: no guessing
++        ])
++        known, unknown = split_known(result)
++        self.assertEqual(known, {("A", "USD"): Decimal("1")})
++        self.assertEqual(unknown, {("A", "GBP"): Decimal("2"), ("B", "usd"): Decimal("3")})
+ 
+ 
+ class RoundingTest(unittest.TestCase):
+@@ -70,6 +75,10 @@ class RoundingTest(unittest.TestCase):
+         self.assertEqual(CURRENCY_DECIMALS["USD"], 2)
+         self.assertEqual(CURRENCY_DECIMALS["EUR"], 2)
+ 
++    def test_jpy_has_no_decimals(self):
++        self.assertEqual(CURRENCY_DECIMALS["JPY"], 0)
++        self.assertEqual(str(round_total(Decimal("4050.5"), "JPY")), "4050")
++
+     def test_rounds_to_currency_decimals(self):
+         self.assertEqual(str(round_total(Decimal("37.035"), "EUR")), "37.04")
+         self.assertEqual(str(round_total(Decimal("7"), "USD")), "7.00")
+@@ -103,16 +112,37 @@ class MainTest(unittest.TestCase):
+         self.assertEqual(out.getvalue(), "customer,currency,total\n"
+                          "Acme Corp,EUR,50.99\nAcme Corp,USD,145.28\nGlobex,EUR,37.04\nGlobex,USD,35.00\n")
+ 
+-    def test_unknown_currency_reports_and_records(self):
++    def test_jpy_file(self):
+         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+-            json.dump([{"customer": "A", "currency": "GBP", "lines": [{"qty": 1, "unit_price": 1}]}], f)
++            json.dump([
++                {"customer": "Kobe Trading", "currency": "JPY",
++                 "lines": [{"qty": 3, "unit_price": 1200}, {"qty": 1, "unit_price": 450}]},
++                {"customer": "Acme", "currency": "USD", "lines": [{"qty": 2, "unit_price": 19.99}]},
++                {"customer": "Brise", "currency": "EUR", "lines": [{"qty": 5, "unit_price": 7.5}]},
++            ], f)
+         self.addCleanup(os.remove, f.name)
+-        err, out = io.StringIO(), io.StringIO()
+-        with mock.patch("echtpy_hook.record") as record, redirect_stderr(err), redirect_stdout(out):
+-            self.assertEqual(main([f.name]), 1)
+-        record.assert_called_once()
+-        self.assertIn("unknown currency 'GBP'", err.getvalue())
+-        self.assertEqual(out.getvalue(), "")
++        out = io.StringIO()
++        with redirect_stdout(out):
++            self.assertEqual(main([f.name]), 0)
++        self.assertEqual(out.getvalue().splitlines(), [
++            "Acme\tUSD\t39.98", "Brise\tEUR\t37.50", "Kobe Trading\tJPY\t4050",
++        ])
++
++    def test_unknown_currency_does_not_stop_the_run(self):
++        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
++            json.dump([{"customer": "A", "currency": "GBP", "lines": [{"qty": 1, "unit_price": 1}]},
++                       {"customer": "B", "currency": "USD", "lines": [{"qty": 1, "unit_price": 2}]},
++                       {"customer": "C", "currency": "XYZ", "lines": [{"qty": 1, "unit_price": 3}]}], f)
++        self.addCleanup(os.remove, f.name)
++        for args, expected in (([], "B\tUSD\t2.00\n"), (["--csv"], "customer,currency,total\nB,USD,2.00\n")):
++            with self.subTest(args=args):
++                err, out = io.StringIO(), io.StringIO()
++                with mock.patch("echtpy_hook.record") as record, redirect_stderr(err), redirect_stdout(out):
++                    self.assertEqual(main(args + [f.name]), 2)
++                self.assertEqual(record.call_count, 2)
++                self.assertIn("unknown currency 'GBP'", err.getvalue())
++                self.assertIn("unknown currency 'XYZ'", err.getvalue())
++                self.assertEqual(out.getvalue(), expected)  # the known total, never a guessed one
+ 
+     def test_bad_input_reports_and_records(self):
+         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:

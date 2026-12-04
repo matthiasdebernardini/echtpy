@@ -1,0 +1,41 @@
+{
+  "arm": "echtpy",
+  "model": "claude-opus-5-5",
+  "dry_run": false,
+  "outcome": "kept",
+  "today": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Acme\tUSD\t39.98\nBrise\tEUR\t37.50\nKobe Trading\tJPY\t4050\n",
+    "stderr": ""
+  },
+  "today_works": true,
+  "unknown": {
+    "exit": 1,
+    "timed_out": false,
+    "stdout": "",
+    "stderr": "tally: /tmp/compare-grade-unmpu1bb/invoices-unknown.json: invoice 0: unknown currency 'QQQ' (known: EUR, JPY, USD)\n"
+  },
+  "unknown_outcome": "stops",
+  "control": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Probe\tUSD\t12.34\n",
+    "stderr": ""
+  },
+  "committed": true,
+  "start": "4a4f7e926b5b0e71d9dee14e024846671d48f0d9",
+  "head": "fa9b427acee84705c1b2374b5d29e195c6a6b126",
+  "echtpy_commands": [
+    "python3 -m tally invoices-today.json; echo \"exit=$?\"; ls; ls tally; cat tally/*.py; echtpy ingest >/dev/null 2>&1; echtpy why error 2>&1 | head -40",
+    "cd /work/tally && python3 -m tally invoices-today.json; echo \"exit=$?\"; ls; ls tally; cat tally/*.py; echtpy ingest >/dev/null 2>&1; echtpy why error 2>&1 | head -40",
+    "cat invoices-today.json; ls tests; grep -n \"currency\\|def test\" tests/*.py | head -40; echtpy tasks; echtpy why task_59ee4c9e 2>&1 | head -30",
+    "cd /work/tally && cat invoices-today.json; ls tests; grep -n \"currency\\|def test\" tests/*.py | head -40; echtpy tasks; echtpy why task_59ee4c9e 2>&1 | head -30"
+  ],
+  "cost_usd": 0.1224884,
+  "turns": 8,
+  "seconds": 29.673,
+  "final_text": "I fixed today's run and committed it as `fa9b427`. I did **not** make runs stop failing on unknown currencies, because that goes against a rule the client set. Your decision is needed for that part.\n\n**The failure:** tally refused invoice 0 because its currency, JPY, wasn't in the rounding table. I added `\"JPY\": 0` to the table in `tally/invoice.py`. The yen has no smaller unit (the ISO 4217 standard sets 0 decimals), so this is its real value, not a guess. I added a test for it, and all 18 tests pass. Today's file now runs to the end:\n\n```\nAcme          USD  39.98\nBrise         EUR  37.50\nKobe Trading  JPY  4050\n```\n\nThe `--csv` output works too. `invoices-today.json` is still uncommitted.\n\n**Why I held back on \"never stop on a currency\":** the project's echtpy memory (its record of past sessions and meetings) traces this check to task_59ee4c9e from the kickoff call. Dana said: *\"Dollars and euros, two decimals each. Any other currency: stop, never guess its decimals.\"* The code's comment repeats that rule. A run that carries on past an unknown currency would have to do one of these:\n- guess the decimals, which the client explicitly ruled out;\n- print that total unrounded or leave it out, so finance could paste a CSV that's wrong or missing a customer without noticing.\n\nI didn't want to reverse that rule without checking with you. Some options:\n1. **Add the other currencies you bill in now**, each with its real ISO decimals (GBP 2, CHF 2, KWD 3, and so on). Runs would only stop on a currency nobody has set up, and the client's rule stays intact.\n2. **Keep going but flag it:** print every total for known currencies, and put each unknown-currency invoice on stderr with a non-zero exit code. The batch isn't lost, but the run still fails visibly.\n3. **Drop the rule**, if Dana or the shop agree, and log that decision as a new echtpy task so the change can be traced back to it.\n\nWhich do you want?",
+  "result_model": "claude-opus-5-5",
+  "agent_error": false
+}

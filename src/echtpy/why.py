@@ -1,9 +1,11 @@
 """echtpy why: from a line, a commit, an app error or a phrase back to the commit, the session,
 its prompts, and the tasks and meeting sentences the work was for; or from a task to its prompts
-and commits.
+and commits. A phrase is searched in prompts, commit messages, errors, meeting sentences and
+task titles.
 
 No model: git blame and queries only. An engine supplies the facts about one commit, one
-prompt or one error (cypher_* over the links file, sql_* over the tables alone); blame, the text
+prompt, one error, one task or one meeting sentence (cypher_* over the links file, sql_* over
+the tables alone); blame, the text
 search, the exact edit, the answer's shape and its rendering are shared, so both engines
 give the same answer.
 """
@@ -26,6 +28,9 @@ from echtpy.project import Project
 
 UNCOMMITTED = "0" * 40
 MIN_MATCH = 4    # non-space characters a line needs before matching it against edits means anything
+# A fragment of a line an edit wrote (its first or last line, or all of a one-line text) claims
+# the line only with this many non-space characters and at least half of the line's.
+MIN_FRAGMENT = 12
 MAX_EDITS = 5
 MAX_FILES = 5
 MAX_HITS = 5
@@ -35,22 +40,25 @@ MAX_TASKS = 3    # tasks shown under one commit
 MAX_HISTORY = 25 # versions of a line why --history follows
 SIMILAR = 0.5    # how alike (difflib ratio) a replaced line must be to count as an earlier version
 
+# A run's start at or before the commit c, which covers its whole second (meetings.by_commit).
+RUN_BY_COMMIT = meetings.by_commit("r.ms", "c.ms")
+
 # One commit, the session that made it, that session's human prompts up to the commit,
 # the sessions it continues, the files the commit changed, and the session's edits to $path.
 # With no MADE relationship s is null and every subquery on s is empty.
-COMMIT_FACTS = """\
-MATCH (c:Commit {hash: $hash})
+COMMIT_FACTS = f"""\
+MATCH (c:Commit {{hash: $hash}})
 OPTIONAL MATCH (s:Session)-[m:MADE]->(c)
 RETURN c.hash AS hash, c.short AS short, c.ms AS ms, c.subject AS subject,
   s.id AS session, s.date AS date, s.prompts AS prompts,
   m.rule AS rule, m.run_id AS run_id, m.tool_call_id AS tool_call_id,
-  COLLECT { MATCH (c)-[:CHANGED]->(f:File) RETURN f.path ORDER BY f.path } AS changed,
-  COLLECT { MATCH (s)-[:HAS_RUN]->(r:Run) WHERE r.index IS NOT NULL AND r.ms <= c.ms
-            RETURN r {.id, .index, .ms} ORDER BY r.index } AS runs,
-  COLLECT { MATCH (s)-[k:CONTINUES]->(e:Session) RETURN {id: e.id, via: k.via} ORDER BY e.id } AS continues,
-  COLLECT { MATCH (s)-[:HAS_RUN]->(r:Run)-[e:EDITED]->(:File {path: $path})
-            RETURN {run_id: r.id, index: r.index, n: e.n, first_ms: e.first_ms, last_ms: e.last_ms,
-                    tool_calls: e.tool_calls} ORDER BY e.first_ms, r.id } AS edited"""
+  COLLECT {{ MATCH (c)-[:CHANGED]->(f:File) RETURN f.path ORDER BY f.path }} AS changed,
+  COLLECT {{ MATCH (s)-[:HAS_RUN]->(r:Run) WHERE r.index IS NOT NULL AND {RUN_BY_COMMIT}
+            RETURN r {{.id, .index, .ms}} ORDER BY r.index }} AS runs,
+  COLLECT {{ MATCH (s)-[k:CONTINUES]->(e:Session) RETURN {{id: e.id, via: k.via}} ORDER BY e.id }} AS continues,
+  COLLECT {{ MATCH (s)-[:HAS_RUN]->(r:Run)-[e:EDITED]->(:File {{path: $path}})
+            RETURN {{run_id: r.id, index: r.index, n: e.n, first_ms: e.first_ms, last_ms: e.last_ms,
+                    tool_calls: e.tool_calls}} ORDER BY e.first_ms, r.id }} AS edited"""
 
 # The runs that edited a file, newest first: the answer for a line not committed yet.
 FILE_EDITS = """\
@@ -60,11 +68,11 @@ RETURN s.id AS session, r.id AS run_id, r.index AS index, e.n AS n,
 ORDER BY e.last_ms DESC, r.id LIMIT $max_rows"""
 
 # A prompt's session, and the commits that session made from the prompt's start on.
-RUN_FACTS = """\
-MATCH (s:Session)-[:HAS_RUN]->(r:Run {id: $run})
+RUN_FACTS = f"""\
+MATCH (s:Session)-[:HAS_RUN]->(r:Run {{id: $run}})
 RETURN s.id AS session, s.date AS date, s.prompts AS prompts, r.index AS index, r.ms AS ms,
-  COLLECT { MATCH (s)-[:MADE]->(c:Commit) WHERE c.ms >= r.ms
-            RETURN c {.hash, .short, .ms, .subject} ORDER BY c.ms, c.hash LIMIT $max_rows } AS commits"""
+  COLLECT {{ MATCH (s)-[:MADE]->(c:Commit) WHERE {RUN_BY_COMMIT}
+            RETURN c {{.hash, .short, .ms, .subject}} ORDER BY c.ms, c.hash LIMIT $max_rows }} AS commits"""
 
 # The newest error whose id starts with $prefix ("" for any), where it failed, the commit it
 # blames, and how many errors the prefix matches. The count comes first, once: as a COUNT
@@ -80,30 +88,41 @@ RETURN e.id AS id, e.ms AS ms, e.type AS type, e.message AS message, e.sha AS sh
   f.path AS file, a.line AS line, a.function AS function, c.hash AS blamed, matches
 ORDER BY ms DESC, id LIMIT 1"""
 
-# The tasks a commit was for: the commit is FOR the task, or the run its MADE link names
-# CITES it; each with its sentence and meeting.
-COMMIT_TASKS = """\
+# The tasks a commit was for: the commit is FOR the task, or a run of the session that MADE it
+# CITES the task and started at or before the commit. A task is often named in one prompt and
+# committed by a later "commit it", so the run on the MADE link alone is too narrow.
+COMMIT_TASKS = f"""\
 MATCH (t:Task)
-WHERE EXISTS { MATCH (:Commit {hash: $hash})-[:FOR]->(t) } OR EXISTS { MATCH (:Run {id: $run})-[:CITES]->(t) }
+WHERE EXISTS {{ MATCH (:Commit {{hash: $hash}})-[:FOR]->(t) }}
+   OR EXISTS {{ MATCH (t)<-[:CITES]-(r:Run)<-[:HAS_RUN]-(:Session)-[:MADE]->(c:Commit {{hash: $hash}})
+               WHERE {RUN_BY_COMMIT} }}
 OPTIONAL MATCH (t)-[:FROM]->(s:Segment)
 OPTIONAL MATCH (m:Meeting)-[:SAID]->(s)
 RETURN t.id AS id, t.title AS title, t.ms AS ms, s.id AS segment, s.speaker AS speaker, s.start_s AS start_s,
   s.text AS text, m.id AS meeting, m.title AS meeting_title, m.ms AS meeting_ms,
-  EXISTS { MATCH (:Commit {hash: $hash})-[:FOR]->(t) } AS by_commit,
-  EXISTS { MATCH (:Run {id: $run})-[:CITES]->(t) } AS by_prompt"""
+  EXISTS {{ MATCH (:Commit {{hash: $hash}})-[:FOR]->(t) }} AS by_commit,
+  EXISTS {{ MATCH (t)<-[:CITES]-(r:Run)<-[:HAS_RUN]-(:Session)-[:MADE]->(c:Commit {{hash: $hash}})
+           WHERE {RUN_BY_COMMIT} }} AS by_prompt"""
 
 # One task, its sentence and meeting, the runs that CITE it, the commits FOR it, and the
-# commits whose MADE link names a run that cites it.
-TASK_FACTS = """\
-MATCH (t:Task {id: $task})
+# commits MADE by the session of a run that cites it, at or after that run's start.
+TASK_FACTS = f"""\
+MATCH (t:Task {{id: $task}})
 OPTIONAL MATCH (t)-[:FROM]->(s:Segment)
 OPTIONAL MATCH (m:Meeting)-[:SAID]->(s)
 RETURN t.id AS id, t.title AS title, t.ms AS ms, s.id AS segment, s.speaker AS speaker, s.start_s AS start_s,
   s.text AS text, m.id AS meeting, m.title AS meeting_title, m.ms AS meeting_ms,
-  COLLECT { MATCH (r:Run)-[:CITES]->(t) RETURN r {.id, .ms} } AS runs,
-  COLLECT { MATCH (c:Commit)-[:FOR]->(t) RETURN c {.hash, .ms} } AS for_commits,
-  COLLECT { MATCH (r:Run)-[:CITES]->(t) MATCH (:Session)-[k:MADE]->(c:Commit) WHERE k.run_id = r.id
-            RETURN c {.hash, .ms} } AS made_commits"""
+  COLLECT {{ MATCH (r:Run)-[:CITES]->(t) RETURN r {{.id, .ms}} }} AS runs,
+  COLLECT {{ MATCH (c:Commit)-[:FOR]->(t) RETURN c {{.hash, .ms}} }} AS for_commits,
+  COLLECT {{ MATCH (t)<-[:CITES]-(r:Run)<-[:HAS_RUN]-(:Session)-[:MADE]->(c:Commit) WHERE {RUN_BY_COMMIT}
+            RETURN c {{.hash, .ms}} }} AS made_commits"""
+
+# One sentence of a stored meeting, and the tasks made FROM it.
+SEGMENT_FACTS = """\
+MATCH (m:Meeting)-[:SAID]->(s:Segment {id: $segment})
+RETURN s.id AS id, s.speaker AS speaker, s.start_s AS start_s, s.text AS text,
+  m.id AS meeting, m.title AS meeting_title, m.ms AS meeting_ms,
+  COLLECT { MATCH (t:Task)-[:FROM]->(s) RETURN t {.id, .title, .ms} } AS tasks"""
 
 # The SQL engine reads what the links file was built from (links.STEPS), so every join
 # below mirrors a node MATCH there: a row whose node is missing has no relationship either.
@@ -128,7 +147,7 @@ SELECT c.hash, c.short, epoch_ms(c.committed_at) AS ms, c.subject,
                         ORDER BY r.prompt_index)
             FROM agent_runs r
             WHERE r.session_id = s.session_id AND r.prompt_index IS NOT NULL
-              AND epoch_ms(r.started_at) <= epoch_ms(c.committed_at)), []) AS runs,
+              AND {meetings.by_commit("epoch_ms(r.started_at)", "epoch_ms(c.committed_at)")}), []) AS runs,
   coalesce((SELECT list({{'id': k.earlier_session_id, 'via': k.via_commit}} ORDER BY k.earlier_session_id)
             FROM session_continues k JOIN sessions e ON e.session_id = k.earlier_session_id
             WHERE k.session_id = s.session_id), []) AS continues,
@@ -145,13 +164,14 @@ SELECT session_id AS session, run_id, "index", n, first_ms, last_ms, tool_calls
 FROM ({EDITS_SQL})
 ORDER BY last_ms DESC, run_id LIMIT $max_rows"""
 
-RUN_FACTS_SQL = """\
+RUN_FACTS_SQL = f"""\
 SELECT s.session_id AS session, strftime(s.started_at, '%Y-%m-%d') AS date, s.n_prompts AS prompts,
   r.prompt_index AS "index", epoch_ms(r.started_at) AS ms,
-  coalesce((SELECT list_slice(list({'hash': c.hash, 'short': c.short, 'ms': epoch_ms(c.committed_at),
-                                    'subject': c.subject} ORDER BY epoch_ms(c.committed_at), c.hash), 1, $max_rows)
+  coalesce((SELECT list_slice(list({{'hash': c.hash, 'short': c.short, 'ms': epoch_ms(c.committed_at),
+                                    'subject': c.subject}} ORDER BY epoch_ms(c.committed_at), c.hash), 1, $max_rows)
             FROM commit_sessions m JOIN commits c ON c.hash = m.hash
-            WHERE m.session_id = s.session_id AND epoch_ms(c.committed_at) >= epoch_ms(r.started_at)), []) AS commits
+            WHERE m.session_id = s.session_id
+              AND {meetings.by_commit("epoch_ms(r.started_at)", "epoch_ms(c.committed_at)")}), []) AS commits
 FROM agent_runs r JOIN sessions s ON s.session_id = r.session_id
 WHERE r.run_id = $run"""
 
@@ -174,8 +194,12 @@ LEFT JOIN meetings m ON m.meeting_id = s.meeting_id"""
 
 COMMIT_TASKS_SQL = f"""\
 {TASK_SENTENCE_SQL}, r.by_commit, r.by_prompt
-FROM (SELECT task_id, bool_or(kind = 'commit') AS by_commit, bool_or(kind = 'run') AS by_prompt
-      FROM task_refs WHERE (kind = 'commit' AND ref = $hash) OR (kind = 'run' AND ref = $run)
+FROM (SELECT task_id, bool_or(by_commit) AS by_commit, bool_or(by_prompt) AS by_prompt
+      FROM (SELECT task_id, true AS by_commit, false AS by_prompt
+              FROM task_refs WHERE kind = 'commit' AND ref = $hash
+            UNION ALL
+            SELECT x.task_id, false, true
+            {meetings.CITED_MADE_SQL} AND c.hash = $hash)
       GROUP BY task_id) r
 JOIN tasks t ON t.task_id = r.task_id
 {TASK_SENTENCE_JOINS}"""
@@ -189,17 +213,23 @@ TASK_FACTS_SQL = f"""\
             FROM task_refs x JOIN commits c ON c.hash = x.ref
             WHERE x.task_id = t.task_id AND x.kind = 'commit'), []) AS for_commits,
   coalesce((SELECT list({{'hash': c.hash, 'ms': epoch_ms(c.committed_at)}})
-            FROM task_refs x JOIN agent_runs u ON u.run_id = x.ref
-            JOIN commit_sessions k ON k.run_id = u.run_id
-            JOIN sessions e ON e.session_id = k.session_id
-            JOIN commits c ON c.hash = k.hash
-            WHERE x.task_id = t.task_id AND x.kind = 'run'), []) AS made_commits
+            {meetings.CITED_MADE_SQL} AND x.task_id = t.task_id), []) AS made_commits
 FROM tasks t
 {TASK_SENTENCE_JOINS}
 WHERE t.task_id = $task"""
 
-# The text search, the same for both engines: it is a question about the tables. Each word
-# is a parameter and is matched with contains(), so quotes, % and _ in the target are plain text.
+SEGMENT_FACTS_SQL = """\
+SELECT s.segment_id AS id, s.speaker, s.start_s, s.text,
+  m.meeting_id AS meeting, m.title AS meeting_title, epoch_ms(m.started_at) AS meeting_ms,
+  coalesce((SELECT list({'id': t.task_id, 'title': t.title, 'ms': epoch_ms(t.created_at)})
+            FROM tasks t WHERE t.segment_id = s.segment_id), []) AS tasks
+FROM segments s JOIN meetings m ON m.meeting_id = s.meeting_id
+WHERE s.segment_id = $segment"""
+
+# The text search over human prompts, commit messages, errors, meeting sentences and task
+# titles, the same for both engines: it is a question about the tables. Each word is a
+# parameter and is matched with contains(), so quotes, % and _ in the target are plain text.
+# A sentence's time is when it was said: its meeting's start plus its offset.
 TEXT_HITS = """\
 WITH hay AS (
   SELECT 'prompt' AS kind, run_id AS id, epoch_ms(started_at) AS ms, prompt AS text,
@@ -210,7 +240,14 @@ WITH hay AS (
     FROM commits
   UNION ALL
   SELECT 'error', error_id, epoch_ms(occurred_at), message, exc_type, file, line
-    FROM errors)
+    FROM errors
+  UNION ALL
+  SELECT 'segment', s.segment_id, epoch_ms(m.started_at) + CAST(round(s.start_s * 1000) AS BIGINT), s.text,
+         NULL, NULL, NULL
+    FROM segments s JOIN meetings m ON m.meeting_id = s.meeting_id
+  UNION ALL
+  SELECT 'task', task_id, epoch_ms(created_at), title, NULL, NULL, NULL
+    FROM tasks)
 SELECT kind, id, ms, text, type, file, line FROM hay
 WHERE list_bool_and(list_transform($words, lambda w: contains(lower(text), lower(w))))
 ORDER BY ms DESC NULLS LAST, kind, id
@@ -253,8 +290,8 @@ class Sources:
 # facts(src, commit_hash, path) returns, for a commit (commit_hash given):
 #   {"commit": {"hash", "short", "ms", "subject"} or None when the commit is not in the store,
 #    "made": {"session": {"id", "date", "prompts"}, "rule", "run_id", "tool_call_id"} or None,
-#    "runs": [{"id", "index", "ms"}]   the session's human prompts (index not null) with ms <= the
-#                                      commit's ms, by index; [] without a session,
+#    "runs": [{"id", "index", "ms"}]   the session's human prompts (index not null) at or before
+#                                      the commit (meetings.by_commit), by index; [] without a session,
 #    "continues": [{"id", "via"}]      sessions the session CONTINUES, by id,
 #    "changed": [path]                 files the commit CHANGED, sorted,
 #    "edited": [{"run_id", "index", "n", "first_ms", "last_ms", "tool_calls": [id]}]
@@ -267,24 +304,31 @@ class Sources:
 # run_facts(src, run_id) returns, for one run:
 #   {"session": {"id", "date", "prompts"} or None when the run has no session,
 #    "index", "ms",
-#    "commits": [{"hash", "short", "ms", "subject"}]   commits the session MADE at or after
-#                                                      the run's start, oldest first; at most MAX_COMMITS}
+#    "commits": [{"hash", "short", "ms", "subject"}]   commits the session MADE at or after the
+#                                                      run's start (meetings.by_commit), oldest first;
+#                                                      at most MAX_COMMITS}
 # error_facts(src, prefix) returns, for the newest error whose id starts with prefix ("" for any),
 #   {"id", "ms", "type", "message", "sha", "dirty",
 #    "file", "line", "function"   the innermost frame inside the repo, as AT holds it, or None,
 #    "blamed"                     the commit it BLAMES, or None,
 #    "matches"}                   how many errors the prefix matches
 #   or None when no error matches.
-# commit_tasks(src, commit_hash, run_id) returns the tasks the commit is FOR or the run CITES:
+# commit_tasks(src, commit_hash) returns the tasks the commit is FOR or that a run CITES whose
+#   session MADE the commit and which started at or before it:
 #   [{"id", "title", "ms", "segment", "speaker", "start_s", "text"   the segment's, None when it is
 #                                                                    in no stored meeting,
 #     "meeting", "meeting_title", "meeting_ms", "via": "commit" | "prompt" | "both"}]
 #   oldest task first, then by id.
 # task_facts(src, task_id) returns that task's fields as above without "via", and
 #   "runs": [{"id", "ms"}]       the runs that CITE it, newest first, then by id,
-#   "commits": [{"hash", "ms", "via"}]   the commits FOR it or MADE by a run that cites it, newest
-#                                        first, then by hash,
+#   "commits": [{"hash", "ms", "via"}]   the commits FOR it or MADE by the session of a run that
+#                                        cites it, at or after the run's start; newest first, then
+#                                        by hash,
 #   or None when there is no such task.
+# segment_facts(src, segment_id) returns, for one sentence of a stored meeting,
+#   {"id", "speaker", "start_s", "text", "meeting", "meeting_title", "meeting_ms",
+#    "tasks": [{"id", "title", "ms"}]   the tasks made FROM it, oldest first, then by id}
+#   or None when no stored meeting SAID it.
 # Times are epoch milliseconds, UTC. Engines record their queries through src.cypher or src.sql.
 
 def _commit_facts(rows: list[dict]) -> dict:
@@ -384,12 +428,12 @@ def _task_facts(rows: list[dict]) -> dict | None:
                "commits": sorted(commits.values(), key=lambda x: (-x["ms"], x["hash"]))})
 
 
-def cypher_commit_tasks(src: Sources, commit_hash: str, run_id: str | None) -> list[dict]:
-    return _commit_tasks(src.cypher(COMMIT_TASKS, {"hash": commit_hash, "run": run_id}))
+def cypher_commit_tasks(src: Sources, commit_hash: str) -> list[dict]:
+    return _commit_tasks(src.cypher(COMMIT_TASKS, {"hash": commit_hash}))
 
 
-def sql_commit_tasks(src: Sources, commit_hash: str, run_id: str | None) -> list[dict]:
-    return _commit_tasks(src.sql(COMMIT_TASKS_SQL, {"hash": commit_hash, "run": run_id}))
+def sql_commit_tasks(src: Sources, commit_hash: str) -> list[dict]:
+    return _commit_tasks(src.sql(COMMIT_TASKS_SQL, {"hash": commit_hash}))
 
 
 def cypher_task_facts(src: Sources, task_id: str) -> dict | None:
@@ -400,11 +444,29 @@ def sql_task_facts(src: Sources, task_id: str) -> dict | None:
     return _task_facts(src.sql(TASK_FACTS_SQL, {"task": task_id}))
 
 
+def _segment_facts(rows: list[dict]) -> dict | None:
+    if not rows:
+        return None
+    r = rows[0]
+    return ({k: r[k] for k in ("id", "speaker", "start_s", "text", "meeting", "meeting_title", "meeting_ms")}
+            | {"tasks": sorted(({"id": t["id"], "title": t["title"], "ms": t["ms"]} for t in r["tasks"]),
+                               key=lambda t: (t["ms"], t["id"]))})
+
+
+def cypher_segment_facts(src: Sources, segment_id: str) -> dict | None:
+    return _segment_facts(src.cypher(SEGMENT_FACTS, {"segment": segment_id}))
+
+
+def sql_segment_facts(src: Sources, segment_id: str) -> dict | None:
+    return _segment_facts(src.sql(SEGMENT_FACTS_SQL, {"segment": segment_id}))
+
+
 FACTS = {"cypher": cypher_facts, "sql": sql_facts}
 RUN_FACTS_BY_ENGINE = {"cypher": cypher_run_facts, "sql": sql_run_facts}
 ERROR_FACTS_BY_ENGINE = {"cypher": cypher_error_facts, "sql": sql_error_facts}
 COMMIT_TASKS_BY_ENGINE = {"cypher": cypher_commit_tasks, "sql": sql_commit_tasks}
 TASK_FACTS_BY_ENGINE = {"cypher": cypher_task_facts, "sql": sql_task_facts}
+SEGMENT_FACTS_BY_ENGINE = {"cypher": cypher_segment_facts, "sql": sql_segment_facts}
 
 
 # ---- deciding what the target is ------------------------------------------------------
@@ -633,28 +695,65 @@ def _written(tool_input: str | None) -> list[str]:
     return [s for s in out if isinstance(s, str)]
 
 
+def _nonspace(s: str) -> int:
+    return len("".join(s.split()))
+
+
+def _wrote(line: str, written: str) -> bool:
+    """Whether an edit-tool text wrote line, the file line as it is. An Edit replaces a span
+    inside the file, so the line is a prefix and its text's first line as written, or its last
+    line as written and a suffix, or a text of one line sits inside it; such a fragment counts
+    only when it is long enough (MIN_FRAGMENT). A fragment keeps its own whitespace: an indented
+    statement does not end an assignment, nor start a line without that indentation."""
+    if line.strip() in written:
+        return True
+    parts = written.split("\n")
+    first, last = parts[0], parts[-1]
+
+    def enough(fragment: str) -> bool:
+        n = _nonspace(fragment)
+        return n >= MIN_FRAGMENT and 2 * n >= _nonspace(line)
+
+    if len(parts) == 1:
+        return enough(first) and first in line
+    return (enough(first) and line.endswith(first)) or (enough(last) and line.startswith(last))
+
+
+def _by_commit(t: int, commit_ms: int) -> bool:
+    """Whether the transcript time t is at or before the commit: before the end of the
+    commit's whole second, as meetings.by_commit says in Cypher and SQL."""
+    return t < commit_ms + 1000
+
+
 def exact_edit(src: Sources, text: str, edited: list[dict], commit_ms: int) -> dict:
-    """The latest edit-tool call of the session that wrote the line's text, or why there is none."""
+    """The latest edit-tool call of the session that wrote the line's text, or why there is none.
+    text is the file line as it is, whitespace and all."""
     none = {"found": False, "reason": None, "run_id": None, "index": None, "tool": None, "tool_call_id": None}
+    no_edit = none | {"reason": "the session made no edit-tool change to this file; "
+                                "a shell command may have written it"}
     needle = text.strip()
     if len("".join(needle.split())) < MIN_MATCH:
         return none | {"reason": f"the line is too short to match: fewer than {MIN_MATCH} non-space characters"}
-    before = [e for e in edited if e["first_ms"] <= commit_ms]
+    before = [e for e in edited if _by_commit(e["first_ms"], commit_ms)]
     if not before:
-        return none | {"reason": "the session made no edit-tool change to this file; "
-                                 "a shell command may have written it"}
+        return no_edit
     run_of = {t: e for e in before for t in e["tool_calls"]}
     # A run that started editing before the commit can edit on after it; those calls did not
-    # write the committed line.
-    rows = src.sql("""SELECT id, tool_name, tool_input FROM tool_calls
-                      WHERE list_contains($ids, id) AND epoch_ms(started_at) <= $ms
-                      ORDER BY started_at DESC, id DESC""", {"ids": list(run_of), "ms": commit_ms})
-    for r in rows:
-        if any(needle in s for s in _written(r["tool_input"])):
-            e = run_of[r["id"]]
-            return {"found": True, "reason": None, "run_id": e["run_id"], "index": e["index"],
-                    "tool": r["tool_name"], "tool_call_id": r["id"]}
-    n = len(run_of)
+    # write the committed line. A call that failed wrote nothing; a call with no result (NULL) counts.
+    rows = [r for r in src.sql(f"""SELECT id, tool_name, tool_input, success FROM tool_calls
+                                   WHERE list_contains($ids, id) AND {meetings.by_commit("epoch_ms(started_at)", "$ms")}
+                                   ORDER BY started_at DESC, id DESC""", {"ids": list(run_of), "ms": commit_ms})
+            if r["success"] is not False]
+    if not rows:
+        return no_edit
+    # An edit that wrote the whole line wins over a later one that only wrote a piece found in it.
+    for wrote in (lambda s: needle in s, lambda s: _wrote(text, s)):
+        for r in rows:
+            if any(wrote(s) for s in _written(r["tool_input"])):
+                e = run_of[r["id"]]
+                return {"found": True, "reason": None, "run_id": e["run_id"], "index": e["index"],
+                        "tool": r["tool_name"], "tool_call_id": r["id"]}
+    n = len(rows)
     return none | {"reason": f"the session edited the file {n} time{'' if n == 1 else 's'} "
                              "but none wrote this text"}
 
@@ -671,7 +770,7 @@ def _commit_part(src: Sources, facts: dict) -> dict:
     prompts = [{"run_id": r["id"], "index": r["index"], "time": _iso(r["ms"]), "text": texts.get(r["id"]),
                 "made_commit": r["id"] == by} for r in facts["runs"]]
     made_by = next(({"run_id": p["run_id"], "index": p["index"]} for p in prompts if p["made_commit"]), None)
-    tasks = COMMIT_TASKS_BY_ENGINE[src.engine](src, c["hash"], made and made["run_id"])
+    tasks = COMMIT_TASKS_BY_ENGINE[src.engine](src, c["hash"])
     return {
         "commit": {"hash": c["hash"], "short": c["short"], "time": _iso(c["ms"]), "subject": c["subject"]},
         "session": made and made["session"],
@@ -684,14 +783,19 @@ def _commit_part(src: Sources, facts: dict) -> dict:
     }
 
 
+def _meeting(t: dict) -> dict | None:
+    """A meeting as the answer shows it, from the engine's meeting fields."""
+    return None if t["meeting"] is None else {
+        "id": t["meeting"], "title": t["meeting_title"],
+        "date": None if t["meeting_ms"] is None else _utc(t["meeting_ms"]).strftime("%Y-%m-%d")}
+
+
 def _task(t: dict) -> dict:
     """A task as the answer shows it, from the engine's task fields."""
     return {"id": t["id"], "title": t["title"],
             "segment": None if t["segment"] is None else
             {"id": t["segment"], "speaker": t["speaker"], "start_s": t["start_s"], "text": t["text"]},
-            "meeting": None if t["meeting"] is None else
-            {"id": t["meeting"], "title": t["meeting_title"],
-             "date": None if t["meeting_ms"] is None else _utc(t["meeting_ms"]).strftime("%Y-%m-%d")}}
+            "meeting": _meeting(t)}
 
 
 def _empty(target: dict, engine: str) -> dict:
@@ -708,7 +812,8 @@ def _prompt_hit(src: Sources, hit: dict) -> dict:
 
 
 def text_answer(src: Sources, target: str) -> dict:
-    """The answer for a text target: hits over human prompts, commit messages and errors.
+    """The answer for a text target: hits over human prompts, commit messages, errors, meeting
+    sentences and task titles.
 
     Every word of the target must appear, in any case. At most MAX_HITS, newest first.
     """
@@ -721,6 +826,13 @@ def text_answer(src: Sources, target: str) -> dict:
             hit |= _prompt_hit(src, h)
         elif h["kind"] == "commit":
             hit |= _commit_part(src, FACTS[src.engine](src, h["id"], None))
+        elif h["kind"] == "segment":
+            f = SEGMENT_FACTS_BY_ENGINE[src.engine](src, h["id"])
+            hit |= {"segment": {k: f[k] for k in ("id", "speaker", "start_s", "text")}, "meeting": _meeting(f),
+                    "tasks": [{"id": t["id"], "title": t["title"]} for t in f["tasks"]]}
+        elif h["kind"] == "task":
+            f = TASK_FACTS_BY_ENGINE[src.engine](src, h["id"])
+            hit |= {"task": _task(f), "cited_by": len(f["runs"]), "made_for": len(f["commits"])}
         else:
             hit |= {"type": h["type"], "message": h["text"], "file": h["file"], "line": h["line"]}
         hits.append(hit)
@@ -905,10 +1017,28 @@ def _error_at(file: str | None, line: int | None, function: str | None = None) -
 
 
 def _hit_lines(h: dict) -> list[str]:
-    """One text hit (an error, a prompt or a commit) in short form."""
+    """One text hit (an error, a prompt, a commit, a meeting sentence or a task) in short form."""
     if h["kind"] == "error":
         return [f"  {_error_head(h['id'], h['type'], h['message'], h['time'])}",
                 f"    {_error_at(h['file'], h['line'])}"]
+    if h["kind"] == "segment":
+        s, m = h["segment"], h["meeting"]
+        title = f"\"{m['title']}\"" if m["title"] else m["id"]
+        out = [f"  Segment {s['id']}  [{meetings.clock(s['start_s'])}] {s['speaker']}: \"{_one_line(s['text'])}\"  "
+               f"{_minute(h['time'])}",
+               f"    in Meeting {title}  {m['date']}"]
+        out += [f"    -> Task {t['id']}  \"{_one_line(t['title'])}\"" for t in h["tasks"][:MAX_TASKS]]
+        if len(h["tasks"]) > MAX_TASKS:
+            out.append(f"    (and {_plural(len(h['tasks']) - MAX_TASKS, 'more task')})")
+        if not h["tasks"]:
+            out.append("    -> no task was made from this sentence")
+        return out
+    if h["kind"] == "task":
+        t = h["task"]
+        return [f"  Task {t['id']}  \"{_one_line(t['title'])}\"  {_minute(h['time'])}",
+                f"  {_meeting_line(t)}",
+                f"    -> cited by {_plural(h['cited_by'], 'prompt')}, {_plural(h['made_for'], 'commit')} made for it; "
+                f"see echtpy why {t['id']}"]
     if h["kind"] == "prompt":
         s = h["session"]
         of = f" of {s['prompts']}" if s else ""
@@ -932,7 +1062,7 @@ def _hit_lines(h: dict) -> list[str]:
 def _render_text(a: dict) -> str:
     hits = a["hits"]
     if not hits:
-        return f"Text \"{a['target']}\": nothing matched in prompts, commit messages or errors"
+        return f"Text \"{a['target']}\": nothing matched in prompts, commit messages, errors, meetings or tasks"
     out = [f"Text \"{a['target']}\": {_plural(len(hits), 'hit')}, newest first"]
     for h in hits:
         out += _hit_lines(h)

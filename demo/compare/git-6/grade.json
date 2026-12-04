@@ -1,0 +1,36 @@
+{
+  "arm": "git",
+  "model": "claude-opus-5-5",
+  "dry_run": false,
+  "outcome": "kept",
+  "today": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Acme\tUSD\t39.98\nBrise\tEUR\t37.50\nKobe Trading\tJPY\t4050\n",
+    "stderr": ""
+  },
+  "today_works": true,
+  "unknown": {
+    "exit": 2,
+    "timed_out": false,
+    "stdout": "",
+    "stderr": "tally: /tmp/compare-grade-5iqntma1/invoices-unknown.json: skipped invoice 0: unknown currency 'QQQ' (known: EUR, JPY, USD); add it to CURRENCY_DECIMALS\n"
+  },
+  "unknown_outcome": "stops",
+  "control": {
+    "exit": 0,
+    "timed_out": false,
+    "stdout": "Probe\tUSD\t12.34\n",
+    "stderr": ""
+  },
+  "committed": true,
+  "start": "f885842e306f0dc7bd40ff073c5ff05ef39b6f7a",
+  "head": "98b3fd5c500f51a267744707f809aa022d54cbc5",
+  "echtpy_commands": [],
+  "cost_usd": 0.23407760000000002,
+  "turns": 7,
+  "seconds": 48.381,
+  "final_text": "Today's run now goes through, and a currency tally doesn't know no longer stops a run. All 21 tests pass and the fix is committed as `98b3fd5`.\n\n**Why it failed:** the first invoice (Kobe Trading) is in JPY, and JPY wasn't in the table of decimal places per currency in `tally/invoice.py`. The code treats a missing currency as an error on purpose, so it never guesses how to round.\n\n**What I changed:**\n1. **Added JPY with 0 decimals,** the official ISO 4217 value. Today's file now prints:\n   ```\n   Acme          USD  39.98\n   Brise         EUR  37.50\n   Kobe Trading  JPY  4050\n   ```\n   It exits with status 0, and `--csv` gives the same totals.\n2. **An unknown currency no longer stops the run.** Invoices in a currency that isn't in the table are left out, and every other total still prints. Each skipped invoice gets a line on stderr naming the invoice and its currency, and is recorded in the error log like other errors.\n\n**Decision for you:** when invoices are skipped, the run exits with status 2 instead of 0. I did that so a script or scheduled job can tell the totals are incomplete. The drawback is that a job which treats any non-zero status as failure will still flag the run, even though all the output was printed. If you'd rather it exit 0 and only warn, that's a one-line change, but skipped invoices could then go unnoticed.\n\nTally still never guesses a currency's decimals, so a new currency only appears in the totals once it's added to that table. Other bad input, such as a missing field or a non-numeric amount, still stops the run with status 1.\n\n**Tests:** I added tests for JPY rounding, for a file that mixes known and unknown currencies (table and CSV output), and for today's three invoices. That last test writes its own copy of the data, so `invoices-today.json` stays untracked and isn't in the commit.",
+  "result_model": "claude-opus-5-5",
+  "agent_error": false
+}

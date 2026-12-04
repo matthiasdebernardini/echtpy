@@ -1,0 +1,95 @@
+diff --git a/tally/invoice.py b/tally/invoice.py
+index cd35f69..2b947e2 100644
+--- a/tally/invoice.py
++++ b/tally/invoice.py
+@@ -4,12 +4,26 @@ import io
+ import json
+ from decimal import ROUND_HALF_EVEN, Decimal
+ 
+-# Decimal places each billing currency is rounded to (task_59ee4c9e). A currency
+-# missing here is an error: add it with its real decimals, never guess them.
+-CURRENCY_DECIMALS = {
+-    "USD": 2,
+-    "EUR": 2,
++# Decimal places each billing currency is rounded to (task_59ee4c9e): the ISO 4217
++# minor units of every active currency, so no real currency stops a run. A code
++# missing here (a typo, a lowercase code, a withdrawn currency) is still an error:
++# add it with its real decimals, never guess them.
++_ISO_4217_BY_DECIMALS = {
++    0: "BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF",
++    2: "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BMD BND BOB BOV BRL "
++       "BSD BTN BWP BYN BZD CAD CDF CHE CHF CHW CNY COP COU CRC CUP CVE CZK DKK DOP "
++       "DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GTQ GYD HKD HNL HTG HUF IDR "
++       "ILS INR IRR JMD KES KGS KHR KPW KYD KZT LAK LBP LKR LRD LSL MAD MDL MGA MKD "
++       "MMK MNT MOP MRU MUR MVR MWK MXN MXV MYR MZN NAD NGN NIO NOK NPR NZD PAB PEN "
++       "PGK PHP PKR PLN QAR RON RSD RUB SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP "
++       "STN SVC SYP SZL THB TJS TMT TOP TRY TTD TWD TZS UAH USD USN UZS VED VES WST "
++       "XCD XCG YER ZAR ZMW ZWG",
++    3: "BHD IQD JOD KWD LYD OMR TND",
++    4: "CLF UYW",
+ }
++CURRENCY_DECIMALS = {code: decimals
++                     for decimals, codes in _ISO_4217_BY_DECIMALS.items()
++                     for code in codes.split()}
+ 
+ 
+ class InvoiceError(ValueError):
+diff --git a/tests/test_invoice.py b/tests/test_invoice.py
+index a22f0be..bddd36b 100644
+--- a/tests/test_invoice.py
++++ b/tests/test_invoice.py
+@@ -60,7 +60,7 @@ class TotalsTest(unittest.TestCase):
+             totals({"customer": "A"})
+ 
+     def test_unknown_currency_raises(self):
+-        for currency in ("GBP", "usd"):  # case matters too: no guessing
++        for currency in ("XYZ", "usd"):  # case matters too: no guessing
+             with self.subTest(currency=currency), self.assertRaisesRegex(InvoiceError, "invoice 0: unknown currency"):
+                 totals([{"customer": "A", "currency": currency, "lines": []}])
+ 
+@@ -70,6 +70,14 @@ class RoundingTest(unittest.TestCase):
+         self.assertEqual(CURRENCY_DECIMALS["USD"], 2)
+         self.assertEqual(CURRENCY_DECIMALS["EUR"], 2)
+ 
++    def test_table_has_iso_4217_minor_units(self):
++        for code, decimals in {"JPY": 0, "KRW": 0, "GBP": 2, "CHF": 2, "KWD": 3, "BHD": 3, "CLF": 4}.items():
++            with self.subTest(code=code):
++                self.assertEqual(CURRENCY_DECIMALS[code], decimals)
++
++    def test_jpy_rounds_to_whole_yen(self):
++        self.assertEqual(format_totals({("A", "JPY"): Decimal("1234.5")}), ["A\tJPY\t1234"])
++
+     def test_rounds_to_currency_decimals(self):
+         self.assertEqual(str(round_total(Decimal("37.035"), "EUR")), "37.04")
+         self.assertEqual(str(round_total(Decimal("7"), "USD")), "7.00")
+@@ -81,10 +89,10 @@ class RoundingTest(unittest.TestCase):
+             self.assertEqual(format_totals({("A", "JPY"): Decimal("99.5")}), ["A\tJPY\t100"])
+ 
+     def test_formatting_unknown_currency_raises(self):
+-        with self.assertRaisesRegex(InvoiceError, "unknown currency 'GBP'"):
+-            format_totals({("A", "GBP"): Decimal("1")})
+-        with self.assertRaisesRegex(InvoiceError, "unknown currency 'GBP'"):
+-            format_csv({("A", "GBP"): Decimal("1")})
++        with self.assertRaisesRegex(InvoiceError, "unknown currency 'XYZ'"):
++            format_totals({("A", "XYZ"): Decimal("1")})
++        with self.assertRaisesRegex(InvoiceError, "unknown currency 'XYZ'"):
++            format_csv({("A", "XYZ"): Decimal("1")})
+ 
+ 
+ class MainTest(unittest.TestCase):
+@@ -105,13 +113,13 @@ class MainTest(unittest.TestCase):
+ 
+     def test_unknown_currency_reports_and_records(self):
+         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+-            json.dump([{"customer": "A", "currency": "GBP", "lines": [{"qty": 1, "unit_price": 1}]}], f)
++            json.dump([{"customer": "A", "currency": "XYZ", "lines": [{"qty": 1, "unit_price": 1}]}], f)
+         self.addCleanup(os.remove, f.name)
+         err, out = io.StringIO(), io.StringIO()
+         with mock.patch("echtpy_hook.record") as record, redirect_stderr(err), redirect_stdout(out):
+             self.assertEqual(main([f.name]), 1)
+         record.assert_called_once()
+-        self.assertIn("unknown currency 'GBP'", err.getvalue())
++        self.assertIn("unknown currency 'XYZ'", err.getvalue())
+         self.assertEqual(out.getvalue(), "")
+ 
+     def test_bad_input_reports_and_records(self):

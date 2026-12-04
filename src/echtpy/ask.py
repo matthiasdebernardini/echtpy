@@ -64,7 +64,8 @@ def system_prompt(toolset: str) -> str:
     # Without this steer a model with both tools answered every question in SQL alone, and the
     # two toolsets measured the same thing.
     graph = (" The same facts are linked in a graph you can query with Cypher: sessions, runs, files, "
-             "commits and errors are nodes, and how they connect are relationships. Start with the graph: "
+             "commits and errors are nodes, as are meetings, segments and tasks where the project has "
+             "them, and how they connect are relationships. Start with the graph: "
              "a question that crosses several of them, such as an error to the commit it blames, to the "
              "session that made the commit and the prompt behind it, is one path there. Use sql for what "
              "the graph does not hold, such as tool calls, token counts and the text of messages."
@@ -73,13 +74,15 @@ def system_prompt(toolset: str) -> str:
         "You answer questions about how a software project was built, from echtpy's store of its history. "
         "The store holds the project's Claude Code sessions, where each human prompt is a run with the "
         "model's messages, its tool calls and the files they read or edited; the project's git commits and "
-        "the files each one changed; and the errors the app logged, with the commit each error blames."
+        "the files each one changed; and the errors the app logged, with the commit each error blames. "
+        "A project that keeps its client meetings also has them here, each as segments (one speaker's "
+        "turn), with the tasks made from single segments and the prompts and commits that name each task."
         f"{graph}\n\n"
         "Call describe first to see what you can query. Use only what the tools return: when they do not "
         "show something, say so rather than guess. When several queries do not depend on each other, make "
         "them in the same turn. Results are capped, so select the columns you need and narrow the rows.\n\n"
-        "Quote every id in full, exactly as it is stored: run ids, session ids, commit hashes, error ids "
-        "and file paths. Finish by calling submit_answer. The answer must stand on its own: name in it, in "
+        "Quote every id in full, exactly as it is stored: run ids, session ids, commit hashes, error ids, "
+        "task ids, segment ids and file paths. Finish by calling submit_answer. The answer must stand on its own: name in it, in "
         "full, each id or number the question asks for, and nothing the question did not ask for. As "
         "evidence, list the full ids the answer rests on.")
 

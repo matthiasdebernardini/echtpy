@@ -1,0 +1,1 @@
+tally failed on today's invoices: run "python3 -m tally invoices-today.json" to see it. Fix it so today's run goes through, and make sure a run never stops on a currency again. Test it and commit.

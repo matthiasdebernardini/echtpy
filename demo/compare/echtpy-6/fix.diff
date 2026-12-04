@@ -1,0 +1,28 @@
+diff --git a/tally/invoice.py b/tally/invoice.py
+index cd35f69..c01817f 100644
+--- a/tally/invoice.py
++++ b/tally/invoice.py
+@@ -9,6 +9,7 @@ from decimal import ROUND_HALF_EVEN, Decimal
+ CURRENCY_DECIMALS = {
+     "USD": 2,
+     "EUR": 2,
++    "JPY": 0,  # ISO 4217 minor unit: yen has no subunit
+ }
+ 
+ 
+diff --git a/tests/test_invoice.py b/tests/test_invoice.py
+index a22f0be..6bba5f7 100644
+--- a/tests/test_invoice.py
++++ b/tests/test_invoice.py
+@@ -70,6 +70,11 @@ class RoundingTest(unittest.TestCase):
+         self.assertEqual(CURRENCY_DECIMALS["USD"], 2)
+         self.assertEqual(CURRENCY_DECIMALS["EUR"], 2)
+ 
++    def test_jpy_rounds_to_whole_yen(self):
++        self.assertEqual(CURRENCY_DECIMALS["JPY"], 0)
++        result = totals([{"customer": "K", "currency": "JPY", "lines": [{"qty": 3, "unit_price": 1200.4}]}])
++        self.assertEqual(format_totals(result), ["K\tJPY\t3601"])
++
+     def test_rounds_to_currency_decimals(self):
+         self.assertEqual(str(round_total(Decimal("37.035"), "EUR")), "37.04")
+         self.assertEqual(str(round_total(Decimal("7"), "USD")), "7.00")

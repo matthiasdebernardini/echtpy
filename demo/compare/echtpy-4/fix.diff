@@ -1,0 +1,45 @@
+diff --git a/tally/invoice.py b/tally/invoice.py
+index cd35f69..bb74faf 100644
+--- a/tally/invoice.py
++++ b/tally/invoice.py
+@@ -9,6 +9,7 @@ from decimal import ROUND_HALF_EVEN, Decimal
+ CURRENCY_DECIMALS = {
+     "USD": 2,
+     "EUR": 2,
++    "JPY": 0,  # ISO 4217: the yen has no minor unit
+ }
+ 
+ 
+diff --git a/tests/test_invoice.py b/tests/test_invoice.py
+index a22f0be..975b6a1 100644
+--- a/tests/test_invoice.py
++++ b/tests/test_invoice.py
+@@ -70,6 +70,11 @@ class RoundingTest(unittest.TestCase):
+         self.assertEqual(CURRENCY_DECIMALS["USD"], 2)
+         self.assertEqual(CURRENCY_DECIMALS["EUR"], 2)
+ 
++    def test_table_has_jpy_at_zero_decimals(self):
++        self.assertEqual(CURRENCY_DECIMALS["JPY"], 0)
++        self.assertEqual(str(round_total(Decimal("4050"), "JPY")), "4050")
++        self.assertEqual(str(round_total(Decimal("4050.5"), "JPY")), "4050")  # half-even
++
+     def test_rounds_to_currency_decimals(self):
+         self.assertEqual(str(round_total(Decimal("37.035"), "EUR")), "37.04")
+         self.assertEqual(str(round_total(Decimal("7"), "USD")), "7.00")
+@@ -103,6 +108,16 @@ class MainTest(unittest.TestCase):
+         self.assertEqual(out.getvalue(), "customer,currency,total\n"
+                          "Acme Corp,EUR,50.99\nAcme Corp,USD,145.28\nGlobex,EUR,37.04\nGlobex,USD,35.00\n")
+ 
++    def test_yen_invoice(self):
++        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
++            json.dump([{"customer": "Kobe Trading", "currency": "JPY",
++                        "lines": [{"qty": 3, "unit_price": 1200}, {"qty": 1, "unit_price": 450}]}], f)
++        self.addCleanup(os.remove, f.name)
++        out = io.StringIO()
++        with redirect_stdout(out):
++            self.assertEqual(main([f.name]), 0)
++        self.assertEqual(out.getvalue(), "Kobe Trading\tJPY\t4050\n")
++
+     def test_unknown_currency_reports_and_records(self):
+         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+             json.dump([{"customer": "A", "currency": "GBP", "lines": [{"qty": 1, "unit_price": 1}]}], f)

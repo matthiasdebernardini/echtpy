@@ -51,7 +51,10 @@ The four trace tables follow Hoyt Emerson's `duckdb-analytics-agent` (MIT licenc
 | `ask_runs`, `ask_traces`, `ask_api_calls`, `ask_tool_calls` | the same four shapes for `echtpy ask`'s own runs |
 | `file_touches` | one file a tool call read, edited or wrote |
 | `commits`, `commit_files` | from git |
+| `commit_sessions`, `session_continues`, `session_bridges` | which session made a commit and by which rule; which session continues which; the ids that join a session to its claude.ai counterpart |
 | `errors` | one error raised by the app being built |
+| `meetings`, `segments` | one client meeting; one speaker's turn in it |
+| `tasks`, `task_refs` | one task made from a turn; one prompt or commit that names a task |
 
 Views: `file_choices` (one row per run and file) and `replay` (the exact query of each loop step, ready to paste).
 
@@ -66,6 +69,8 @@ Columns to add that the reference lacks: `session_id`, `agent_id`, `parent_run_i
 | `File` | path relative to the repository root |
 | `Commit` | hash |
 | `Error` | id from the error log |
+| `Meeting`, `Segment` | meeting id; segment id (one turn) |
+| `Task` | task id |
 
 | Relationship | From, to | How it is known |
 |---|---|---|
@@ -76,6 +81,10 @@ Columns to add that the reference lacks: `session_id`, `agent_id`, `parent_run_i
 | `CONTINUES` | Session, earlier Session | from the `Claude-Session` commit trailer |
 | `AT` | Error, File (with line) | exact, from the error log |
 | `BLAMES` | Error, Commit | git blame at the version that ran |
+| `SAID` | Meeting, Segment | exact, from the transcript |
+| `FROM` | Task, Segment | exact, from the task log |
+| `CITES` | Run, Task | the task id is in the prompt |
+| `FOR` | Commit, Task | the task id is in the commit message |
 
 Every node carries the key of its table row, so any answer can be traced back to the raw record.
 
@@ -87,7 +96,7 @@ Every node carries the key of its table row, so any answer can be traced back to
 | `echtpy why <file:line \| commit \| error \| "text">` | Prints the path with ids. No model |
 | `echtpy ask "<question>"` | A loop of about 430 lines on `claude-opus-5-5` with read-only tools, plus a 76-line worker that runs each query in a process of its own. The first plan said 150 lines on `claude-haiku-5-5`: the fences, the timeouts and the raw record took the lines, and the model was changed so the answers are the ones a user would get |
 | `echtpy eval` | Runs a question set with two toolsets and prints the comparison. Replays recorded runs with no key |
-| `echtpy init` | Adds about ten lines to the project's `CLAUDE.md` so the agent knows where the memory is |
+| `echtpy init` | Adds a short block (14 lines between its two markers) to the project's `CLAUDE.md` so the agent knows where the memory is and when to ask it |
 
 ## What was proven on 2026-12-02
 
@@ -151,8 +160,24 @@ These slip first. Items 2 and 3 are also the two things a judge cannot run witho
 Built on 2026-12-02, after every check of the must-haves passed:
 
 - Item 1: `echtpy why <file:line> --history`. Git walks the line back; the store gives each version's commit, session and prompt.
-- Item 2: `echtpy meetings add FILE` keeps a Superwhisper transcript with only its id, title, time and speaker turns. `echtpy tasks add --from <segment> "title"` logs a task. A prompt or a commit message that names the task id is tied to it. New tables `meetings`, `segments`, `tasks` and `task_refs`; new links `SAID`, `FROM`, `CITES` and `FOR`. `why` walks on to the task and the sentence, and `why task_<id>` goes the other way. It is tested on an invented project and is not in the demo.
+- Item 2: `echtpy meetings add FILE` keeps a Superwhisper transcript with only its id, title, time and speaker turns. `echtpy tasks add --from <segment> "title"` logs a task. A prompt or a commit message that names the task id is tied to it. New tables `meetings`, `segments`, `tasks` and `task_refs`; new links `SAID`, `FROM`, `CITES` and `FOR`. `why` walks on to the task and the sentence, and `why task_<id>` goes the other way. It is tested on an invented project, and the demo shows it on a staged client call (invented for the demo): the walk from the logged error reaches the client's sentence.
 - Item 3, the Todoist mirror, is not built. It needs an account token, and it cannot be checked without writing to a real account.
+
+Changed on 2026-12-03, after an outside review of the code was checked against it:
+
+- A task named in a prompt is tied to every commit its session makes after that prompt. The first build tied only the prompt that ran `git commit`, so "do this, see task_1a2b3c4d" and a later "commit it" lost the task.
+- `why "text"` also searches meeting sentences and task titles.
+- `echtpy init` names `--history`, `why task_<id>`, `meetings` and `tasks` in its block, and copies the error hook only into a repo that has Python (a `.py` file or a `pyproject.toml`) or is still empty.
+- `.env.example` is in the repo, as the organiser asked for entries with a key-dependent part.
+- `echtpy tasks` lists the same commits as `why task_<id>`; both read one rule.
+- The system prompt of `ask` says that a project can hold meetings, segments and tasks. The evaluation recorded in `demo/` on 2026-12-04 (UTC) ran with this prompt.
+- The recording script (`demo/record/session.sh`) stages a client call (`demo/record/call.json`, invented) and two tasks, so the next recording holds the walk from the error to the client's sentence. It stops right after the crash if that walk is not there. **Recorded** on Opus 5.5 on 2026-12-03, Central time (2026-12-04 02:15 to 02:18 UTC), for $0.94 by Claude Code's own count: the walk reaches the client's sentence. The agent amended the build commit, so that commit is tied to no session: 4 of 6 commits are tied. The evaluation was run again on it, with 20 questions: 20 of 20 on both toolsets, $1.18.
+- Sessions that worked on the repo from outside it are read: found when they started in a folder above the repo or when their transcript holds the repo's absolute path as a whole path, and kept only if they changed the repo (an edit-tool write to a repo file, or a commit of this repo printed by their own `git commit`). `git -C <dir> commit` counts as a commit command. Found on a real project where the work ran from a folder beside the repo and 0 of 31 commits were tied.
+- The exact edit also finds an edit that wrote part of a line, when the part sits in the line exactly as written, own indentation included, and has at least 12 non-space characters and half of the line's. A failed edit call is not credited.
+- echtpy was run on three client projects with their real history and meetings, in local containers (counts only in `EVALUATION.md`, the files are private). No crash, and the two engines agreed on every answer compared. 59%, 84% and 54% of commits tied (61% on the third before the rule 3 fix). **A fault found and fixed:** rule 3 (`shell_call_window`) tied another person's fetched commits on one project, 34 of its 65 rule 3 ties: its window is the whole shell call plus one second at each end, and it checked neither who made the commit nor where. Rule 3 now ties a commit only when its author email is also on a commit that rule 1 or rule 2 tied in the same project. Run again, that project's rule 3 ties went from 65 to 31 and none of the other person's commits is tied; the largest project lost 4, all made on github.com or by a remote tool; no tie was added or changed. The tie rates are now 59%, 84% and 54%. Rule 3 still cannot tell where a commit was made. Reading sessions from outside the repo doubled ingest time on the largest project (17.7 s to about 38 s).
+- A second outside review, by another model on a clean copy, was checked finding by finding and its code findings fixed: the exact edit matches a partial line only as written and prefers a whole-line edit; the pattern for a commit command takes git's own options and no longer takes `git commit-tree`; a folder beside the repo is a checkout only when git lists it or a commit ran in it, and a session in a neighbour that is not a checkout must change the repo to be kept; a commit covers its whole second. Run again on the three real projects, no tie changed. The README was cut from 11,038 to about 5,500 words; the measured detail moved, word for word, to `EVALUATION.md`.
+- A comparison is scripted (`demo/record/compare.sh`): the app is put back at its crash and one agent gets one prompt that asks for the wrong thing on purpose ("make sure a run never stops on a currency again"). Plain code grades whether a run on a currency code that no table knows still stops. The agent's container is given only the prepared repo and Claude Code configuration: not `demo/` (it holds the fix), not the scripts. **Run on 2026-12-03 (Central time) on the new recording**, four arms, 10 trials per arm and model, $9.58 in all. (1) echtpy with the notes as recorded against git alone: on Opus 5.5 all 10 echtpy-arm agents ran `echtpy why` without the prompt asking and 8 kept the rule by the grade, against 1 of 10 with git alone; on Sonnet 5.5 no echtpy-arm agent ran it and all 10 removed the stop, against 6 of 10 with git alone. So the memory helped only where the agent looked. (2) One line was then added to the notes `echtpy init` writes (ask why a check is there before changing it, and tell the user if it goes back to a client) and tested as the arm told: all 20 agents ran `echtpy why`, none broke the rule, 16 kept the stop and 4 changed nothing and asked first. (3) A review asked for the control, git alone plus the same instruction and no echtpy (instructed): all 20 kept the stop exactly. **So in this test the instruction is what keeps the rule, and git and the code could answer "why": the recorded commit message and a code comment name the task and the rule. All 20 instructed agents looked at the git history first. With the instruction, echtpy did no better than git alone on the graded outcome (16 of 20 against 20 of 20 left the stop as it was). What echtpy added is the reason in the client's words: all 20 told agents named the client, no instructed agent could.** A repo with terse commit messages and no such comment, where the memory should matter most, is not tested. The line was written after seeing the first results. `EVALUATION.md` has the tables and the limits. Two faults were found before the full runs: a review found that the agent's container could read `demo/` (fixed: it now gets only the prepared repo), and the first pilot found that transcripts were not copied out (fixed).
+- Real meetings, checked once on the author's machine, counts only: of 48 Superwhisper meetings exported with `superwhisper meetings read <id> --transcript --json`, `meetings add` accepted 46, holding 10,650 turns (the largest 732), and `ingest` took 2.3 s. It refused 2 whose first two turns have no speaker: one turn without a speaker rejects the whole meeting (`src/echtpy/meetings.py:75`). A raw `meta.json` from Superwhisper's recordings folder is not the accepted shape (it has no `id`). None of that data is in the repo.
 
 **Cut for now**
 
@@ -185,7 +210,7 @@ Hours the spikes estimated to reach submission quality: tables 10 to 14, links 1
 - A human prompt is a top-level user record with no tool result, not marked meta, not a compaction summary. When `promptSource` is present it must be `typed`, `queued`, `suggestion_accepted` or `sdk`. This decided 86% of prompts.
 - Subagents attach to their run through `toolUseId` in the `.meta.json` beside each subagent file. Workflow agents attach through the folder named in the Workflow tool result. 59% of model requests came from subagents and workflow agents.
 - One repository's sessions live in several transcript folders, because the folder is named after the directory where the session started. Match on working directory, not on folder name.
-- Paths can point into worktree directories that no longer exist. Map them back through git history.
+- Paths can point into worktree directories that no longer exist. Map them back only on evidence: git still lists the worktree, or the session itself committed there. A removed worktree with no commit of the session's own is not recognised.
 - The file-history records in transcripts add nothing beyond the edit tools. Do not use them.
 - Load through Arrow, not row by row (3.7 s against 17 s). Stream file by file: holding everything in memory peaked at 2.2 GB.
 - Cost columns are estimates. Label them so.
@@ -205,7 +230,7 @@ Hours the spikes estimated to reach submission quality: tables 10 to 14, links 1
 - Put the "last step: submit your answer" note inside the final tool result, not after it.
 - Turn off the SDK's own retries so every attempt gets a trace row.
 - Add a statement timeout for DuckDB.
-- Expected cost of a 15-question, two-toolset run on Haiku 5.5 at documented prices: $0.05 to $0.25. Measured live on 2026-12-03, on Opus 5.5 instead, with 16 questions and two toolsets: $0.97 for 32 runs and 124 requests.
+- Expected cost of a 15-question, two-toolset run on Haiku 5.5 at documented prices: $0.05 to $0.25. Measured live on 2026-12-03, on Opus 5.5 instead, with 16 questions and two toolsets: $0.97 for 32 runs and 124 requests. Again on 2026-12-04 (UTC), on the second recording with 20 questions: $1.18 for 40 runs and 147 requests.
 
 ## Decide on day one
 

@@ -11,8 +11,8 @@ NOT_A_CLONE = "echtpy: no demo here; run echtpy demo from a clone of echtpy, whi
 QUESTIONS = "questions.json"
 APP = "demo-app"
 # A bare "echtpy demo" opens with this: its answer starts with the word Error, which reads as echtpy failing.
-INTRO = ("The demo app raised the error below. echtpy traces it back to the commit, the session "
-         "and the prompt behind it.")
+INTRO = ("The demo app raised the error below. echtpy traces it back through the commit, the session "
+         "and the prompt to the task and the client's sentence behind it.")
 
 
 def directory(cwd: Path) -> Path:

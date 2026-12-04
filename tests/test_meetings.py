@@ -9,10 +9,11 @@ import pytest
 import relate
 
 import fixture
-from cc_records import Transcript, text_block
-from echtpy import cli, schema
+from cc_records import Transcript, text_block, write_result
+from echtpy import cli, schema, why
 
 S5 = "11111111-0000-4000-8000-000000000005"
+S6 = "11111111-0000-4000-8000-000000000006"
 MEETING_ID = "mtg-2026-12-01-kickoff"
 PREFIX = "seg_mtg-2026"
 PLANTED = ["ana.private@example.invalid", "PRIVATE-NOTE-PLANTED-42", "SUMMARY-PLANTED-77",
@@ -242,10 +243,58 @@ def test_the_listing_commands(fx, capsys):
         f"  commits: {short}\n")
     (t,) = json.loads(ok(fx, capsys, "tasks", "--json"))["tasks"]
     assert t["id"] == task_id and t["runs"] == [fx.runs["s5_cites"]]
-    assert t["commits"] == [{"hash": fx.commits["C6"], "short": short}]
+    assert t["commits"] == [{"hash": fx.commits["C6"], "short": short, "via": "commit"}]
     assert t["sentence"] == {"segment_id": f"{PREFIX}_1", "meeting_id": MEETING_ID,
                              "meeting_title": "Kickoff with the shop owner", "speaker": "Ana", "start_s": 1.0,
                              "text": "The export button is broken on Safari."}
+
+
+def build_cited_earlier(fx, capsys) -> tuple[str, str]:
+    """build_linked, a second task from turn 4, and a session that cites task 1 in prompt 1,
+    commits C7 in prompt 2 without naming it, cites task 2 in prompt 3, after C7, and commits C8
+    naming task 2 in prompt 4."""
+    task_1 = build_linked(fx, capsys)
+    task_2 = ok(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_4", "round totals right").strip()
+    r = fixture.RECORDED_ROOT
+    s6 = Transcript(S6, cwd=r, start=datetime(2026, 12, 9, 12, 0, 0))
+    fx.runs["s6_1"] = s6.prompt(f"make export work on Safari, see {task_1}")
+    s6.tool("Write", {"file_path": f"{r}/safari.py", "content": "y = 1\n"}, "File created.",
+            tool_use_result=write_result(f"{r}/safari.py", "y = 1\n"))
+    fx.runs["s6_2"] = s6.prompt("commit it")
+    c7 = fx.commits["C7"] = fixture._commit(fx.repo, {"safari.py": "y = 1\n"}, "export on Safari",
+                                            datetime(2026, 12, 9, 12, 0, 5))
+    s6.bash_commit("git commit -qm 'export on Safari'", c7[:7], "export on Safari")
+    fx.runs["s6_3"] = s6.prompt(f"next, {task_2}")
+    s6.tool("Write", {"file_path": f"{r}/totals.py", "content": "z = 1\n"}, "File created.",
+            tool_use_result=write_result(f"{r}/totals.py", "z = 1\n"))
+    fx.runs["s6_4"] = s6.prompt("commit it")
+    c8 = fx.commits["C8"] = fixture._commit(fx.repo, {"totals.py": "z = 1\n"}, f"round totals\n\nFor {task_2}.",
+                                            datetime(2026, 12, 9, 12, 0, 11))
+    s6.bash_commit("git commit -qm 'round totals'", c8[:7], "round totals")
+    s6.write(fx.transcripts)
+    ok(fx, capsys, "ingest")
+    return task_1, task_2
+
+
+def test_tasks_list_commits_made_after_a_prompt_that_cites_them(fx, capsys):
+    task_1, task_2 = build_cited_earlier(fx, capsys)
+    c6, c7, c8 = fx.commits["C6"], fx.commits["C7"], fx.commits["C8"]
+    got = {t["id"]: t for t in json.loads(ok(fx, capsys, "tasks", "--json"))["tasks"]}
+    assert got[task_1]["commits"] == [{"hash": c6, "short": c6[:7], "via": "commit"},
+                                      {"hash": c7, "short": c7[:7], "via": "prompt"},
+                                      {"hash": c8, "short": c8[:7], "via": "prompt"}]
+    assert got[task_2]["commits"] == [{"hash": c8, "short": c8[:7], "via": "both"}]
+    text = ok(fx, capsys, "tasks").splitlines()
+    commits_line = {line.split()[0]: text[i + 3] for i, line in enumerate(text) if line.startswith("task_")}
+    assert commits_line == {task_1: f"  commits: {c6[:7]}, {c7[:7]} (after a prompt), {c8[:7]} (after a prompt)",
+                            task_2: f"  commits: {c8[:7]}"}
+    # echtpy tasks and echtpy why task_<id> give the same commits, by the same rule.
+    for task_id, t in got.items():
+        for engine in ([], ["--sql"]):
+            made_for = json.loads(ok(fx, capsys, "why", task_id, "--json", *engine))["made_for"]
+            assert made_for["count"] <= why.MAX_HITS
+            assert {(c["id"], c["via"]) for c in made_for["commits"]} == \
+                {(c["hash"], c["via"]) for c in t["commits"]}
 
 
 def test_listings_need_the_store(fx, capsys):
@@ -260,12 +309,23 @@ def test_an_empty_project_says_so(fx, capsys):
     assert json.loads(ok(fx, capsys, "tasks", "--json")) == {"tasks": []}
 
 
-def test_the_demo_has_no_meetings_or_tasks(capsys, monkeypatch, tmp_path):
+def test_the_demo_has_one_meeting_and_its_two_tasks(capsys, monkeypatch, tmp_path):
     monkeypatch.chdir(Path(__file__).resolve().parents[1])
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
-    for args, text in ((["demo", "meetings"], "no meetings in this project\n"),
-                       (["demo", "tasks"], "no tasks in this project\n")):
-        cli.main(args)
-        assert capsys.readouterr().out == text
     cli.main(["demo", "meetings", "--json"])
-    assert json.loads(capsys.readouterr().out) == {"meetings": []}
+    assert json.loads(capsys.readouterr().out) == {"meetings": [
+        {"id": "shopcall-2026-12-01", "title": "Kickoff call with the shop", "started_at": "2026-12-01T15:00:00",
+         "turns": 5}]}
+    cli.main(["demo", "tasks", "--json"])
+    got = {t["id"]: t for t in json.loads(capsys.readouterr().out)["tasks"]}
+    assert {i: (t["title"], t["sentence"]["meeting_id"], t["sentence"]["segment_id"], t["sentence"]["speaker"],
+                t["sentence"]["text"], t["runs"], [(c["short"], c["via"]) for c in t["commits"]])
+            for i, t in got.items()} == {
+        "task_630e1da7": ("CSV output for finance", "shopcall-2026-12-01", "seg_shopcall_2", "Dana",
+                          "Yes. And we need the totals as CSV too, so finance can paste them into the spreadsheet.",
+                          ["02c167a8-cad7-4867-af22-88af550e7ebe"], [("e5e94a1", "both")]),
+        "task_59ee4c9e": ("Round totals per currency, never guess decimals", "shopcall-2026-12-01", "seg_shopcall_4",
+                          "Dana", "Dollars and euros, two decimals each. Any other currency: stop, never guess its "
+                          "decimals.",
+                          ["f6c2d9be-4460-495a-9df5-599100a974eb"], [("4a4f7e9", "both"), ("5e5844c", "commit")]),
+    }

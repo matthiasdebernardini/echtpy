@@ -239,6 +239,93 @@ def test_trailer_to_same_session_gives_nothing(linked):
     assert not [c for c in cont if c["session_id"] == "s3"]
 
 
+def commit_by(repo, author: str, message: str, when: datetime, files: dict[str, str]) -> str:
+    """Commit as another author ("Name <email>") at a UTC time; returns the hash."""
+    for name, text in files.items():
+        (repo / name).write_text(text, encoding="utf-8")
+        git(repo, "add", name)
+    git(repo, "commit", "-q", f"--author={author}", "-m", message, when=when)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def link_calls(con, proj, calls) -> dict:
+    gittables.load(con, proj)
+    store.upsert(con, "sessions", [{"session_id": s, "started_at": at(-60)} for s in ("s1", "s2")])
+    store.upsert(con, "tool_calls", calls)
+    linker.link(con, proj)
+    return {r["hash"]: r for r in rows(con, "SELECT * FROM commit_sessions")}
+
+
+def test_shell_window_ties_only_an_author_who_commits_from_the_sessions(env):
+    repo, proj, con = env
+    own = commit(repo, "own, by git commit", at(0), {"f.txt": "1\n"})
+    fetched = commit_by(repo, "Other Person <other@example.invalid>", "made elsewhere, fetched later",
+                        at(10), {"g.txt": "1\n"})
+    scripted = commit(repo, "own, by a script", at(20), {"f.txt": "2\n"})
+    made = link_calls(con, proj, [
+        call("t_commit", "s1", at(-0.1), at(0.1), commit_call=True),
+        # A long-running command that happens to cover the other person's commit time.
+        call("t_long", "s2", at(5), at(15)),
+        call("t_script", "s1", at(19.9), at(20.1)),
+    ])
+    assert made[own]["rule"] == "commit_call_window"
+    assert fetched not in made
+    r = made[scripted]
+    assert (r["session_id"], r["rule"], r["tool_call_id"]) == ("s1", "shell_call_window", "t_script")
+
+
+def test_shell_window_ties_nothing_without_a_git_commit_tie(env):
+    repo, proj, con = env
+    scripted = commit(repo, "own, by a script", at(20), {"f.txt": "1\n"})
+    made = link_calls(con, proj, [call("t_script", "s1", at(19.9), at(20.1))])
+    assert scripted not in made
+
+
+def test_author_email_case_does_not_matter(env):
+    repo, proj, con = env
+    own = commit_by(repo, "Dev <Dev@Example.com>", "by git commit", at(0), {"f.txt": "1\n"})
+    scripted = commit_by(repo, "Dev <dev@example.com>", "by a script", at(20), {"f.txt": "2\n"})
+    made = link_calls(con, proj, [
+        call("t_commit", "s1", at(-0.1), at(0.1), commit_call=True, hashes=[own[:7]]),
+        call("t_script", "s2", at(19.9), at(20.1)),
+    ])
+    assert made[own]["rule"] == "hash_in_output"
+    assert made[scripted]["rule"] == "shell_call_window" and made[scripted]["session_id"] == "s2"
+
+
+def test_a_commit_shared_by_two_sessions_does_not_vouch_for_its_author(env):
+    repo, proj, con = env
+    shared = commit(repo, "by git commit, in two sessions' windows", at(0), {"f.txt": "1\n"})
+    scripted = commit(repo, "by a script", at(10), {"f.txt": "2\n"})
+    made = link_calls(con, proj, [
+        call("t_commit1", "s1", at(-0.1), at(0.1), commit_call=True),
+        call("t_commit2", "s2", at(-0.2), at(0.2), commit_call=True),
+        call("t_long", "s1", at(5), at(15)),
+    ])
+    assert shared not in made and scripted not in made
+
+
+def test_a_missing_or_empty_author_email_never_ties_by_shell_window(env):
+    repo, proj, con = env
+    own = commit_by(repo, "Dev <dev@example.com>", "by git commit", at(0), {"f.txt": "1\n"})
+    own_empty = commit_by(repo, "Nobody <>", "by git commit, no email", at(5), {"f.txt": "2\n"})
+    empty = commit_by(repo, "Nobody <>", "by a script, no email", at(20), {"f.txt": "3\n"})
+    missing = commit_by(repo, "Dev <dev@example.com>", "by a script, email lost", at(21), {"f.txt": "4\n"})
+    gittables.load(con, proj)
+    con.execute("UPDATE commits SET author_email = NULL WHERE hash = ?", [missing])
+    store.upsert(con, "sessions", [{"session_id": s, "started_at": at(-60)} for s in ("s1", "s2")])
+    store.upsert(con, "tool_calls", [
+        call("t_commit", "s1", at(-0.1), at(0.1), commit_call=True),
+        call("t_commit_empty", "s1", at(4.9), at(5.1), commit_call=True),
+        call("t_long", "s2", at(15), at(25)),
+    ])
+    linker.link(con, proj)
+    made = {r["hash"]: r for r in rows(con, "SELECT * FROM commit_sessions")}
+    assert con.execute("SELECT author_email FROM commits WHERE hash = ?", [empty]).fetchone() == ("",)
+    assert made[own]["rule"] == made[own_empty]["rule"] == "commit_call_window"
+    assert empty not in made and missing not in made
+
+
 # --- errors -------------------------------------------------------------------
 
 def write_log(proj, lines):

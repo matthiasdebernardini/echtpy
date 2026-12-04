@@ -10,7 +10,7 @@ import duckdb
 import pytest
 import relate
 
-from echtpy import ask, cli, demo, schema
+from echtpy import ask, cli, demo, evaluate, schema
 
 DEMO = Path(__file__).resolve().parents[1] / "demo"
 SECRET_ENV = "ECHTPY_TEST_SECRET"
@@ -90,15 +90,26 @@ def test_the_store_rebuilds_to_the_same_rows(clone, capsys):
     assert graph_counts(store) == committed_graph
 
 
-def test_the_latest_error_reaches_its_prompt_and_exact_edit(clone, capsys):
+def test_the_latest_error_reaches_the_clients_sentence_and_exact_edit(clone, capsys):
     status, out, _ = run(capsys, "demo")
     assert status == 0
     lines = out.splitlines()
     assert lines[:2] == [demo.INTRO, ""]
     lines = lines[2:]
     assert lines[0].startswith("Error err_") and "InvoiceError" in lines[0]
-    assert [line.strip().split()[1] for line in lines[2:5]] == ["Commit", "Session", "Prompt"]
-    assert "exact edit: found (Edit, tool call " in lines[5]
+    assert [line.strip().split()[1] for line in lines[2:7]] == ["Commit", "Session", "Prompt", "Task", "Meeting"]
+    assert 'Dana: "Dollars and euros, two decimals each. Any other currency: stop, never guess its decimals."' in lines[6]
+    assert "exact edit: found (Edit, tool call " in lines[7]
+
+
+def test_every_question_has_a_truth_and_no_truth_value_is_wrong(clone):
+    questions = evaluate.load_questions(clone / "demo" / demo.QUESTIONS)
+    expected = evaluate.answers(demo.project(clone / "demo"), questions)
+    for q in questions:
+        truth, wrong = expected[q["id"]]
+        assert truth and not set(truth) & set(wrong), q["id"]
+        assert evaluate.grade(" and ".join(truth), truth, wrong), q["id"]
+
 
 def test_the_recorded_evaluation_replays_with_no_key(clone, capsys):
     questions = json.loads((clone / "demo" / "questions.json").read_text())
