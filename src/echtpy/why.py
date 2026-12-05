@@ -1,13 +1,13 @@
-"""echtpy why: from a line, a commit, an app error or a phrase back to the commit, the session,
-its prompts, and the tasks and meeting sentences the work was for; or from a task to its prompts
-and commits. A phrase is searched in prompts, commit messages, errors, meeting sentences and
-task titles.
+"""echtpy why: from a line, a commit, an app error, an app log record or a phrase back to the
+commit, the session, its prompts, and the tasks and meeting sentences the work was for; or from a
+task to its prompts and commits. A phrase is searched in prompts, commit messages, errors, meeting
+sentences and task titles, and apart from those in log records.
 
 No model: git blame and queries only. An engine supplies the facts about one commit, one
 prompt, one error, one task or one meeting sentence (cypher_* over the links file, sql_* over
 the tables alone); blame, the text
-search, the exact edit, the answer's shape and its rendering are shared, so both engines
-give the same answer.
+search, the log records, the exact edit, the answer's shape and its rendering are shared, so
+both engines give the same answer.
 """
 import json
 import os
@@ -34,6 +34,8 @@ MIN_FRAGMENT = 12
 MAX_EDITS = 5
 MAX_FILES = 5
 MAX_HITS = 5
+MAX_LOG_HITS = 2 # call sites whose log records a text target matched
+MAX_LOGS = 5     # log records shown before an error
 MAX_COMMITS = 5  # commits shown under a prompt hit
 SHOWN = 100      # characters of a prompt shown on one line
 MAX_TASKS = 3    # tasks shown under one commit
@@ -253,6 +255,47 @@ WHERE list_bool_and(list_transform($words, lambda w: contains(lower(text), lower
 ORDER BY ms DESC NULLS LAST, kind, id
 LIMIT $max_rows"""
 
+# Log records are tables only, in both engines: they are not in the links file, since 100,000 of
+# them cost 7 s of graph build (tool calls stay out for the same reason). So every fact about a
+# record below is SQL for Cypher too; from the commit its line blames on, the engine walks as before.
+
+# The newest log record whose id starts with $prefix ("" for any). resolve has already made a
+# prefix name exactly one record.
+LOG_FACTS_SQL = """\
+SELECT l.log_id AS id, epoch_ms(l.logged_at) AS ms, l.level, l.logger, l.message, l.exc, l.git_sha AS sha,
+  l.dirty, l.file, l.line, l.function, l.text, l.launch_id AS launch, l.pid, l.seq, l.blame_commit,
+  c.hash AS blamed
+FROM logs l
+LEFT JOIN commits c ON c.hash = l.blame_commit
+WHERE starts_with(l.log_id, $prefix)
+ORDER BY l.logged_at DESC, l.source_line DESC, l.log_id DESC LIMIT 1"""
+
+# What the same process of the same launch logged before an error: its seq is one counter shared
+# by errors and logs, so a smaller seq is exactly "before". The count is taken before the LIMIT.
+LOGGED_BEFORE_SQL = """\
+SELECT count(*) OVER () AS n, log_id AS id, epoch_ms(logged_at) AS ms, level, logger, message, exc, file, line
+FROM logs
+WHERE launch_id = $launch AND pid = $pid AND seq < $seq
+ORDER BY seq DESC, log_id DESC LIMIT $max_rows"""
+
+# Log records a text target matches, in message or exc, with TEXT_HITS's matching; then one hit
+# per call site, so "invoice 101" and "invoice 102" from one line are one hit. A record a library
+# made names no line: there, and only there, its level, logger and message stand in for the site. Kept apart from
+# TEXT_HITS: records are always newer than the prompts and commits that built the code, and would
+# take all of its places.
+LOG_HITS = """\
+WITH hit AS (
+  SELECT log_id, logged_at, source_line, level, logger, message, exc, file, line,
+    count(*) OVER site AS n,
+    row_number() OVER (site ORDER BY logged_at DESC, source_line DESC, log_id DESC) AS r
+  FROM logs
+  WHERE list_bool_and(list_transform($words, lambda w: contains(lower(concat_ws(chr(10), message, exc)), lower(w))))
+  WINDOW site AS (PARTITION BY file, line, CASE WHEN file IS NULL THEN [level, logger, message] END))
+SELECT log_id AS id, epoch_ms(logged_at) AS ms, level, logger, message, exc, file, line, n AS count
+FROM hit WHERE r = 1
+ORDER BY logged_at DESC, source_line DESC, log_id DESC
+LIMIT $max_rows"""
+
 
 class UserError(Exception):
     """A mistake the user can fix; the command line prints it as one line and exits 2."""
@@ -329,6 +372,8 @@ class Sources:
 #   {"id", "speaker", "start_s", "text", "meeting", "meeting_title", "meeting_ms",
 #    "tasks": [{"id", "title", "ms"}]   the tasks made FROM it, oldest first, then by id}
 #   or None when no stored meeting SAID it.
+# A log record has no engine function: its facts are SQL in both (LOG_FACTS_SQL), and from the
+# commit its line blames on, facts above take over.
 # Times are epoch milliseconds, UTC. Engines record their queries through src.cypher or src.sql.
 
 def _commit_facts(rows: list[dict]) -> dict:
@@ -526,15 +571,32 @@ def _task_matches(project: Project, prefix: str) -> list[str]:
     return [r[0] for r in rows]
 
 
+def _log_matches(project: Project, prefix: str) -> tuple[int, str | None]:
+    """How many log records the prefix matches, and the first id; a count, since logs are many."""
+    parquet = store.literal(str(project.tables / "logs.parquet"))
+    return duckdb.execute(f"SELECT count(*), min(log_id) FROM read_parquet({parquet}) WHERE starts_with(log_id, ?)",
+                          [prefix]).fetchone()
+
+
 def resolve(project: Project, target: str) -> dict:
-    """What the target names: {"kind": "error" | "task" | "line" | "commit" | "text", ...}.
+    """What the target names: {"kind": "error" | "log" | "task" | "line" | "commit" | "text", ...}.
 
     A line carries "path" (relative to the repo root) and "line"; a commit carries "hash"; a
-    task carries "task". Anything shaped like a task id or its prefix must name one task; other
-    text that starts with task_ is searched as before.
+    task carries "task"; a log record carries "log", its whole id, or "" for "log", the newest.
+    Anything shaped like a task or log record id or its prefix must name one; other text that
+    starts with task_ or log_ (log_level) is searched as before.
     """
     if target.startswith("err_") or target == "error":
         return {"kind": "error", "target": target}
+    if target == "log":
+        return {"kind": "log", "target": target, "log": ""}
+    if re.fullmatch(r"log_[0-9a-f]{0,16}", target):
+        n, first = _log_matches(project, target)
+        if not n:
+            raise UserError(f"no log record {target} in the store")
+        if n > 1:
+            raise UserError(f"log prefix {target} is ambiguous: it matches {n} log records")
+        return {"kind": "log", "target": target, "log": first}
     if re.fullmatch(r"task_[0-9a-f]{0,8}", target):
         ids = _task_matches(project, target)
         if not ids:
@@ -799,9 +861,10 @@ def _task(t: dict) -> dict:
 
 
 def _empty(target: dict, engine: str) -> dict:
-    return {"target": target["target"], "kind": target["kind"], "engine": engine, "error": None, "line": None,
-            "commit": None, "session": None, "made": None, "prompts": [], "made_by": None,
-            "continues": [], "changed": None, "tasks": [], "exact_edit": None, "edits": None, "hits": None}
+    return {"target": target["target"], "kind": target["kind"], "engine": engine, "error": None, "log": None,
+            "line": None, "commit": None, "session": None, "made": None, "prompts": [], "made_by": None,
+            "continues": [], "changed": None, "tasks": [], "exact_edit": None, "edits": None, "hits": None,
+            "log_hits": None}
 
 
 def _prompt_hit(src: Sources, hit: dict) -> dict:
@@ -811,11 +874,18 @@ def _prompt_hit(src: Sources, hit: dict) -> dict:
                         for c in facts["commits"]]}
 
 
+def _log_record(r: dict) -> dict:
+    """A log record in short form, from a row with its fields."""
+    return {"id": r["id"], "time": _iso(r["ms"]), "level": r["level"], "logger": r["logger"],
+            "message": r["message"], "exc": r["exc"], "file": r["file"], "line": r["line"]}
+
+
 def text_answer(src: Sources, target: str) -> dict:
     """The answer for a text target: hits over human prompts, commit messages, errors, meeting
-    sentences and task titles.
+    sentences and task titles, and apart from them log hits over log records.
 
-    Every word of the target must appear, in any case. At most MAX_HITS, newest first.
+    Every word of the target must appear, in any case. At most MAX_HITS, newest first; at most
+    MAX_LOG_HITS call sites, each with its newest record and how many it logged that matched.
     """
     out = _empty({"kind": "text", "target": target}, src.engine)
     rows = src.sql(TEXT_HITS, {"words": target.split(), "max_rows": MAX_HITS})
@@ -837,6 +907,8 @@ def text_answer(src: Sources, target: str) -> dict:
             hit |= {"type": h["type"], "message": h["text"], "file": h["file"], "line": h["line"]}
         hits.append(hit)
     out["hits"] = hits
+    out["log_hits"] = [_log_record(r) | {"count": r["count"]}
+                       for r in src.sql(LOG_HITS, {"words": target.split(), "max_rows": MAX_LOG_HITS})]
     return out
 
 
@@ -869,40 +941,76 @@ def error_answer(src: Sources, target: str) -> tuple[dict, float]:
         raise UserError("no errors in the store" if target == "error" else f"no error {target} in the store")
     if target != "error" and e["matches"] > 1:
         raise UserError(f"error prefix {target} is ambiguous: it matches {e['matches']} errors")
-    (row,) = src.sql("SELECT frames, blame_commit FROM errors WHERE error_id = $id", {"id": e["id"]})
+    (row,) = src.sql("SELECT frames, blame_commit, launch_id, pid, seq FROM errors WHERE error_id = $id",
+                     {"id": e["id"]})
     out = _empty({"kind": "error", "target": target}, src.engine)
     out["error"] = {"id": e["id"], "time": _iso(e["ms"]), "type": e["type"], "message": e["message"],
                     "sha": e["sha"], "dirty": e["dirty"], "file": e["file"], "line": e["line"],
-                    "function": e["function"], "frames": json.loads(row["frames"])}
-    if e["blamed"] is None and row["blame_commit"]:
+                    "function": e["function"], "frames": json.loads(row["frames"]),
+                    "logged_before": _logged_before(src, row["launch_id"], row["pid"], row["seq"])}
+    return out, _walk(src, out, out["error"], e["sha"], e["file"], e["line"], e["blamed"], row["blame_commit"])
+
+
+def _logged_before(src: Sources, launch: str | None, pid: int | None, seq: int | None) -> dict | None:
+    """How many records the error's process logged before it in that launch, and the last
+    MAX_LOGS of them, oldest first; None for an error an older hook wrote, which says none of it."""
+    if launch is None or pid is None or seq is None:
+        return None
+    rows = src.sql(LOGGED_BEFORE_SQL, {"launch": launch, "pid": pid, "seq": seq, "max_rows": MAX_LOGS})
+    return {"count": rows[0]["n"] if rows else 0, "records": [_log_record(r) for r in reversed(rows)]}
+
+
+def _walk(src: Sources, out: dict, head: dict, sha: str | None, file: str | None, line: int | None,
+          blamed: str | None, blame_commit: str | None) -> float:
+    """From the line that raised an error or logged a record (head is the answer's "error" or
+    "log") on to the commit that wrote it, its session, prompts, tasks and the exact edit, filled
+    into out. blamed is the commit ingest blamed if the store has it; blame_commit is the one ingest
+    blamed. Returns the ms git took. The exact edit looks for that line's text at that version."""
+    if blamed is None and blame_commit:
         # Ingest blamed a commit that git log no longer lists: it was amended or rebased away
-        # after the error. The line was committed; only its commit is gone from the history.
-        out["error"]["blame_gone"] = row["blame_commit"]
-        return out, 0.0
-    if e["blamed"] is None:
+        # after the line ran. The line was committed; only its commit is gone from the history.
+        head["blame_gone"] = blame_commit
+        return 0.0
+    if blamed is None:
         # Git can know the version that ran and still blame nothing: the number points at a
         # blank line, past the end or into a file not committed there, so the failing line was
         # never committed. That happens with uncommitted changes, and on a clean tree when the
         # file was new and not yet added, which the hook does not count as a change.
         # The sha is checked so a log line can never pass an option to git.
-        if not (e["file"] and re.fullmatch(r"[0-9a-f]{4,64}", e["sha"] or "")):
-            return out, 0.0
+        if not (file and re.fullmatch(r"[0-9a-f]{4,64}", sha or "")):
+            return 0.0
         b0 = time.perf_counter()
-        known = _git(src.project, "cat-file", "-e", f"{e['sha']}^{{commit}}").returncode == 0
-        text = line_at(src.project, e["sha"], e["file"], e["line"]) if known else None
+        known = _git(src.project, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+        text = line_at(src.project, sha, file, line) if known else None
         blame_ms = (time.perf_counter() - b0) * 1000
         if known:
-            out["line"] = {"path": e["file"], "number": e["line"], "text": text, "commit": None}
-        return out, blame_ms
+            out["line"] = {"path": file, "number": line, "text": text, "commit": None}
+        return blame_ms
     b0 = time.perf_counter()
-    text = line_at(src.project, e["sha"], e["file"], e["line"])
+    text = line_at(src.project, sha, file, line)
     blame_ms = (time.perf_counter() - b0) * 1000
-    out["line"] = {"path": e["file"], "number": e["line"], "text": text, "commit": e["blamed"]}
-    facts = FACTS[src.engine](src, e["blamed"], e["file"])
+    out["line"] = {"path": file, "number": line, "text": text, "commit": blamed}
+    facts = FACTS[src.engine](src, blamed, file)
     out |= _commit_part(src, facts)
     if facts["made"] and text is not None:
         out["exact_edit"] = exact_edit(src, text, facts["edited"], facts["commit"]["ms"])
-    return out, blame_ms
+    return blame_ms
+
+
+def log_answer(src: Sources, target: dict) -> tuple[dict, float]:
+    """The answer for "log" (the newest log record) or a log record's id or prefix, and the ms git
+    took: the record, then the same walk as an error's from the line that logged it. Its commit is
+    the one ingest blamed for that line at the version that ran."""
+    rows = src.sql(LOG_FACTS_SQL, {"prefix": target["log"]})
+    if not rows:
+        raise UserError("no log records in the store")
+    r = rows[0]
+    out = _empty(target, src.engine)
+    out["log"] = {"id": r["id"], "time": _iso(r["ms"]), "level": r["level"], "logger": r["logger"],
+                  "message": r["message"], "exc": r["exc"], "sha": r["sha"], "dirty": r["dirty"], "file": r["file"],
+                  "line": r["line"], "function": r["function"], "text": r["text"], "launch": r["launch"],
+                  "pid": r["pid"], "seq": r["seq"]}
+    return out, _walk(src, out, out["log"], r["sha"], r["file"], r["line"], r["blamed"], r["blame_commit"])
 
 
 def _open(project: Project, engine: str) -> Sources:
@@ -935,6 +1043,11 @@ def answer(project: Project, target: str, engine: str = "cypher", history: bool 
     start = time.perf_counter()
     if not (project.tables / "commits.parquet").is_file():
         raise UserError(f"no store at {project.store} yet; run echtpy ingest first")
+    # A view over a table file that is not there fails with DuckDB's own error, so say which.
+    missing = next((t for t in schema.TABLE_NAMES if not (project.tables / f"{t}.parquet").is_file()), None)
+    if missing:
+        raise UserError(f"the store at {project.store} was built by an older echtpy and has no {missing} table; "
+                        "run echtpy ingest")
     if engine == "cypher" and not project.links.is_file():
         raise UserError(f"no links file at {project.links}; run echtpy ingest, or answer from the tables with --sql")
     t = resolve(project, target)
@@ -946,6 +1059,8 @@ def answer(project: Project, target: str, engine: str = "cypher", history: bool 
         blame_ms = 0.0
         if t["kind"] == "error":
             out, blame_ms = error_answer(src, target)
+        elif t["kind"] == "log":
+            out, blame_ms = log_answer(src, t)
         elif t["kind"] == "text":
             out = text_answer(src, target)
         elif t["kind"] == "task":
@@ -1060,12 +1175,21 @@ def _hit_lines(h: dict) -> list[str]:
 
 
 def _render_text(a: dict) -> str:
-    hits = a["hits"]
-    if not hits:
-        return f"Text \"{a['target']}\": nothing matched in prompts, commit messages, errors, meetings or tasks"
-    out = [f"Text \"{a['target']}\": {_plural(len(hits), 'hit')}, newest first"]
+    hits, log_hits = a["hits"], a["log_hits"]
+    if not hits and not log_hits:
+        return (f"Text \"{a['target']}\": nothing matched in prompts, commit messages, errors, log records, "
+                "meetings or tasks")
+    if hits:
+        out = [f"Text \"{a['target']}\": {_plural(len(hits), 'hit')}, newest first"]
+    else:
+        out = [f"Text \"{a['target']}\": nothing matched in prompts, commit messages, errors, meetings or tasks"]
     for h in hits:
         out += _hit_lines(h)
+    if log_hits:
+        out.append(f"Log records: {_plural(len(log_hits), 'hit')}, one per place that logged them, newest first")
+    for h in log_hits:
+        n = _plural(h["count"], "record")
+        out += [f"  {_log_head(h)}", f"    at {h['file']}:{h['line']}, {n}" if h["file"] else f"    {n}"]
     return "\n".join(out)
 
 
@@ -1151,47 +1275,97 @@ def _commit_lines(a: dict, arrow: str) -> tuple[list[str], list[str], str]:
     return walk, tail, ids
 
 
-def _render_error(a: dict) -> str:
-    e = a["error"]
-    out = [_error_head(e["id"], e["type"], e["message"], e["time"])]
-    at = f"  {_error_at(e['file'], e['line'], e['function'])}"
-    if e["file"] is None:
-        out.append(at)
-        out.append(f"ids: error={e['id']}")
-        return "\n".join(out)
-    if e["sha"] is None:
+def _walk_lines(a: dict, head: dict, logged_text: bool, line_name: str, event: str) -> tuple[list[str], list[str], str]:
+    """The lines from an error's or a log record's "at" line on: the at line with its version and
+    the walk to the commit, then the tail and the ids, as _commit_lines gives them. head is the
+    answer's "error" or "log"; logged_text, whether the hook logged the line's text; line_name
+    ("the failing line") and event ("the error") name them in the sentences."""
+    if head["sha"] is None:
         version = "no version recorded"
-    elif e["dirty"]:
-        version = f"version {e['sha'][:7]}, uncommitted changes when it ran"
+    elif head["dirty"]:
+        version = f"version {head['sha'][:7]}, uncommitted changes when it ran"
         if a["commit"]:
             version += ", so the commit is the last committed version of that line"
     else:
-        version = f"version {e['sha'][:7]}, clean tree"
-    out.append(f"{at}  ({version})")
+        version = f"version {head['sha'][:7]}, clean tree"
+    out = [f"  {_error_at(head['file'], head['line'], head['function'])}  ({version})"]
     walk, tail, ids = _commit_lines(a, "  <- ") if a["commit"] else ([], [], "")
-    if e.get("blame_gone"):
-        walk = [f"  the line was committed in {e['blame_gone'][:7]}, which is no longer in the history (amended or "
-                "rebased since the error), so no session can be named"]
+    if head.get("blame_gone"):
+        walk = [f"  the line was committed in {head['blame_gone'][:7]}, which is no longer in the history (amended "
+                f"or rebased since {event}), so no session can be named"]
     elif a["line"] and not a["commit"]:
-        where = f"line {e['line']} of {e['file']} at {e['sha'][:7]}"
+        where = f"line {head['line']} of {head['file']} at {head['sha'][:7]}"
         exists = "does not exist" if a["line"]["text"] is None else None
-        if not e["dirty"]:
+        if not head["dirty"]:
             walk = [f"  the code that ran was not committed yet: {where} " + (exists or "is not the line that ran")
                     + " (a new file that was never added does not count as an uncommitted change), "
                     "so no commit is blamed"]
-        elif e["frames"][-1].get("text") is not None:
+        elif logged_text:
             # The logged text did not match: uncommitted changes may have moved the line, so
             # it may well have been committed at another number.
-            walk = [f"  the failing line cannot be placed at the committed version: {where} "
+            walk = [f"  {line_name} cannot be placed at the committed version: {where} "
                     + (exists or "is not the line that ran") + ", so no commit is blamed"]
         else:
-            walk = [f"  the failing line was not committed: {where} " + (exists or "is not code")
+            walk = [f"  {line_name} was not committed: {where} " + (exists or "is not code")
                     + ", so no commit wrote it"]
     out += walk or ["  the version that ran is not known, so the line cannot be blamed"]
+    return out, tail, ids
+
+
+def _clock(iso: str | None) -> str:
+    return "time unknown" if iso is None else iso[11:19] + " UTC"
+
+
+def _log_what(r: dict) -> str:
+    # "LEVEL logger: message", and the exception logger.exception carried, in brackets.
+    what = " ".join(x for x in (r["level"], r["logger"]) if x) + f": {_one_line(r['message'])}"
+    return what + (f"  ({_one_line(r['exc'])})" if r["exc"] else "")
+
+
+def _log_head(r: dict) -> str:
+    return f"Log {r['id']}  {_log_what(r)}  {_minute(r['time'])}"
+
+
+def _logged_before_lines(before: dict | None) -> list[str]:
+    """What the error's run logged before it, when it logged anything."""
+    if not before or not before["count"]:
+        return []
+    out = [f"Log records the same run of the app wrote before the error: the last {len(before['records'])} "
+           f"of {before['count']}, oldest first"]
+    for r in before["records"]:
+        at = f"  at {r['file']}:{r['line']}" if r["file"] else ""
+        out.append(f"  {_clock(r['time'])}  {_log_what(r)}{at}  {r['id']}")
+    return out
+
+
+def _render_error(a: dict) -> str:
+    e = a["error"]
+    out = [_error_head(e["id"], e["type"], e["message"], e["time"])]
+    if e["file"] is None:
+        out.append(f"  {_error_at(e['file'], e['line'], e['function'])}")
+        out += _logged_before_lines(e["logged_before"])  # with no line to blame, all there is to go on
+        out.append(f"ids: error={e['id']}")
+        return "\n".join(out)
+    walk, tail, ids = _walk_lines(a, e, e["frames"][-1].get("text") is not None, "the failing line", "the error")
+    out += walk
     out.append("Frames inside the repo, outermost first:")
     out += [f"  {f['file']}:{f['line']}" + (f" in {f['function']}" if f["function"] else "") for f in e["frames"]]
+    out += _logged_before_lines(e["logged_before"])
     out += tail
     out.append(f"ids: error={e['id']}" + (f" {ids}" if ids else ""))
+    return "\n".join(out)
+
+
+def _render_log(a: dict) -> str:
+    r = a["log"]
+    out = [_log_head(r)]
+    if r["file"] is None:
+        out.append("  made by code with no file in the repo (a library), so it names no line to blame")
+        out.append(f"ids: log={r['id']}")
+        return "\n".join(out)
+    walk, tail, ids = _walk_lines(a, r, r["text"] is not None, "the logging line", "the record")
+    out += walk + tail
+    out.append(f"ids: log={r['id']}" + (f" {ids}" if ids else ""))
     return "\n".join(out)
 
 
@@ -1231,6 +1405,8 @@ def render(a: dict) -> str:
         return _render_task(a)
     if a["kind"] == "error":
         return _render_error(a)
+    if a["kind"] == "log":
+        return _render_log(a)
     out = []
     arrow = "  <- " if a["line"] else ""
     if a["line"]:

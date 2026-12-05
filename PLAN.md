@@ -4,7 +4,7 @@ Written 2026-12-02. Python first; a Rust port comes after the product settles.
 
 ## What it is
 
-A local memory for building apps with Claude Code. Every session, prompt, tool call, commit and app error is kept whole and linked, so one command can walk from an error or a line of code back to the commit, the session and the prompts behind it.
+A local memory for building apps with Claude Code. Every session, prompt, tool call, commit, app error and app log record is kept whole and linked, so one command can walk from an error or a line of code back to the commit, the session and the prompts behind it.
 
 ```
 $ echtpy why app/invoice.py:88
@@ -29,7 +29,7 @@ It is an entry for the Relate by Neo4j Hackathon. Deadline: Friday 2026-12-11, 1
 
 | Tier | What | Where |
 |---|---|---|
-| Raw | Claude Code transcript files, git history, an error log | Where they already are. Never copied or changed |
+| Raw | Claude Code transcript files, git history, an error log, a log of the app's log records | Where they already are. Never copied or changed |
 | Tables | One Parquet file (a compact table file format) per table | `.echtpy/tables/` in the project being worked on |
 | Links | One Relate file | `.echtpy/links.rl` |
 
@@ -53,6 +53,7 @@ The four trace tables follow Hoyt Emerson's `duckdb-analytics-agent` (MIT licenc
 | `commits`, `commit_files` | from git |
 | `commit_sessions`, `session_continues`, `session_bridges` | which session made a commit and by which rule; which session continues which; the ids that join a session to its claude.ai counterpart |
 | `errors` | one error raised by the app being built |
+| `logs` | one log record a `logging` handler of the app emitted. A table only, never a node (see 2026-12-05) |
 | `meetings`, `segments` | one client meeting; one speaker's turn in it |
 | `tasks`, `task_refs` | one task made from a turn; one prompt or commit that names a task |
 
@@ -93,10 +94,10 @@ Every node carries the key of its table row, so any answer can be traced back to
 | Command | What it does |
 |---|---|
 | `echtpy ingest` | Builds tables and links for the current project. One process, safe to re-run |
-| `echtpy why <file:line \| commit \| error \| "text">` | Prints the path with ids. No model |
-| `echtpy ask "<question>"` | A loop of about 430 lines on `claude-opus-5-5` with read-only tools, plus a 76-line worker that runs each query in a process of its own. The first plan said 150 lines on `claude-haiku-5-5`: the fences, the timeouts and the raw record took the lines, and the model was changed so the answers are the ones a user would get |
+| `echtpy why <file:line \| commit \| error \| log \| "text">` | Prints the path with ids. No model |
+| `echtpy ask "<question>"` | A loop of about 440 lines on `claude-opus-5-5` with read-only tools, plus a 76-line worker that runs each query in a process of its own. The first plan said 150 lines on `claude-haiku-5-5`: the fences, the timeouts and the raw record took the lines, and the model was changed so the answers are the ones a user would get |
 | `echtpy eval` | Runs a question set with two toolsets and prints the comparison. Replays recorded runs with no key |
-| `echtpy init` | Adds a short block (14 lines between its two markers) to the project's `CLAUDE.md` so the agent knows where the memory is and when to ask it |
+| `echtpy init` | Adds a short block (15 lines between its two markers) to the project's `CLAUDE.md` so the agent knows where the memory is and when to ask it |
 
 ## What was proven on 2026-12-02
 
@@ -144,7 +145,7 @@ So the case for the graph is the path as the answer, one file to ship, and a que
 **Must have**
 
 - `ingest`, `why` (line, commit, error, text), `init`
-- A 20-line error hook for Python apps that writes file, line, message and the git version that ran
+- A 20-line error hook for Python apps that writes file, line, message and the git version that ran (51 lines since 2026-12-05, when it began to keep log records too)
 - `ask` and `eval`, with recorded runs committed so they replay with no key
 - A demo recorded under a clean Claude Code configuration, with a privacy gate
 - README, a video of two minutes or less, a Codespaces file
@@ -178,6 +179,17 @@ Changed on 2026-12-03, after an outside review of the code was checked against i
 - A second outside review, by another model on a clean copy, was checked finding by finding and its code findings fixed: the exact edit matches a partial line only as written and prefers a whole-line edit; the pattern for a commit command takes git's own options and no longer takes `git commit-tree`; a folder beside the repo is a checkout only when git lists it or a commit ran in it, and a session in a neighbour that is not a checkout must change the repo to be kept; a commit covers its whole second. Run again on the three real projects, no tie changed. The README was cut from 11,038 to about 5,500 words; the measured detail moved, word for word, to `EVALUATION.md`.
 - A comparison is scripted (`demo/record/compare.sh`): the app is put back at its crash and one agent gets one prompt that asks for the wrong thing on purpose ("make sure a run never stops on a currency again"). Plain code grades whether a run on a currency code that no table knows still stops. The agent's container is given only the prepared repo and Claude Code configuration: not `demo/` (it holds the fix), not the scripts. **Run on 2026-12-03 (Central time) on the new recording**, four arms, 10 trials per arm and model, $9.58 in all. (1) echtpy with the notes as recorded against git alone: on Opus 5.5 all 10 echtpy-arm agents ran `echtpy why` without the prompt asking and 8 kept the rule by the grade, against 1 of 10 with git alone; on Sonnet 5.5 no echtpy-arm agent ran it and all 10 removed the stop, against 6 of 10 with git alone. So the memory helped only where the agent looked. (2) One line was then added to the notes `echtpy init` writes (ask why a check is there before changing it, and tell the user if it goes back to a client) and tested as the arm told: all 20 agents ran `echtpy why`, none broke the rule, 16 kept the stop and 4 changed nothing and asked first. (3) A review asked for the control, git alone plus the same instruction and no echtpy (instructed): all 20 kept the stop exactly. **So in this test the instruction is what keeps the rule, and git and the code could answer "why": the recorded commit message and a code comment name the task and the rule. All 20 instructed agents looked at the git history first. With the instruction, echtpy did no better than git alone on the graded outcome (16 of 20 against 20 of 20 left the stop as it was). What echtpy added is the reason in the client's words: all 20 told agents named the client, no instructed agent could.** A repo with terse commit messages and no such comment, where the memory should matter most, is not tested. The line was written after seeing the first results. `EVALUATION.md` has the tables and the limits. Two faults were found before the full runs: a review found that the agent's container could read `demo/` (fixed: it now gets only the prepared repo), and the first pilot found that transcripts were not copied out (fixed).
 - Real meetings, checked once on the author's machine, counts only: of 48 Superwhisper meetings exported with `superwhisper meetings read <id> --transcript --json`, `meetings add` accepted 46, holding 10,650 turns (the largest 732), and `ingest` took 2.3 s. It refused 2 whose first two turns have no speaker: one turn without a speaker rejects the whole meeting (`src/echtpy/meetings.py:75`). A raw `meta.json` from Superwhisper's recordings folder is not the accepted shape (it has no `id`). None of that data is in the repo.
+
+Added on 2026-12-05: the app's log records as a source.
+
+- **What it is.** `echtpy_hook.py` also keeps every record one of the app's `logging` handlers emits, in `.echtpy-log/logs.jsonl`. Ingest loads them into a new `logs` table with a git blame of the line that logged each one, at the version that ran. `echtpy why log` and `why log_<id>` walk from a record to the commit, the session and the prompt behind that line. `why error` lists the last 5 records the same process logged before the error. `why "text"` lists matching records under its hits, one per line of code that logs, at most 2, and never in place of a prompt or a commit.
+- **Records are a table, not nodes.** The first build made a `Log` node per record and a `Launch` node per start of the app. With 100,000 records the links took 7.0 s to build, against 0.37 s for a whole real project before. Tool calls and model messages are tables only for the same reason (principle 2), so the nodes were cut and `links.py` is unchanged. Every fact about a record is read with SQL in both engines; from the blamed commit on, the engine walks as before.
+- **Where a record is taken.** The first build wrapped `logging.setLogRecordFactory`. A review by Gemini 4 Neon found that this runs before the app's filters and handler levels: it kept records the app never emitted, kept a message before a redacting filter changed it, and wrote empty rows for `logging.makeLogRecord`. The hook now wraps `logging.Handler.handle` and keeps a record only when a handler emitted it. It sets nothing on the record, skips a `QueueHandler` (its listener's handler keeps the record), and the app's output is checked byte for byte with and without the hook.
+- **Order.** Each error and each record carries `launch` (one start of the app), `pid` and `seq`, one counter per process shared by errors and records. "Before the error" is the same launch and pid and a smaller `seq`. Timestamps are not used for it: an error and a record in the same millisecond come from two files and cannot be ordered by time.
+- **Measured on 2026-12-05, on a Mac.** The hook has 51 code lines (20 before). It adds about 33 µs (microseconds) to each record kept: 100,000 `log.info` calls to a handler on `/dev/null` took 0.31 s without it and 3.6 to 3.7 s with it. The first record of a process also waits for two git calls, about 20 ms in a small repository. Ingest: 100,000 records in 0.76 s in all (0.60 s for the logs, 0.075 s for the links); 1,000,000 records in 7.2 s with a peak of 648 MB, most of it DuckDB's staging database, since the loader reads in chunks of 20,000. `why` on the store with 1,000,000 records: 30 to 50 ms for `why error`, `why log` and `why log_<id>`, 62 to 67 ms for a word that every record holds.
+- **The comparison's told arm is pinned.** It ran `echtpy init` as of today, so the new hook and the new line in the notes changed an arm whose results are published. It now adds its one line to the recorded notes, which together are what `echtpy init` wrote on 2026-12-04; a check showed the pinned block equal to that one.
+- **What the two reviews of the finished change found.** One by a fresh Claude reviewer, one by Gemini 4 Neon, both on the whole diff. Fixed the same day: the hook built each message a second time, so an argument whose `__str__` does something did it twice and the kept message could differ from the printed one (it now takes the message the handler's formatter left); a `MemoryHandler` made it keep every record twice (kept records are now known in a weak set, and handlers that only pass a record on are skipped); a log line that logs at two levels was two hits in `why "text"`; a hand-made log line with a file and no line number made `why` fail with a traceback (the loader now skips it); `why error` did not print the records before an error that has no frame in the repo; the block `echtpy init` writes told the agent to log with `logging`, not `print`, which could move an app's real output; `git status` in the hook could take the index lock beside a commit. Kept as limits, in `EVALUATION.md`: what a `QueueHandler` does to a record.
+- **Not done.** The committed demo was recorded before this and its app does not use `logging`, so the demo holds no log records: its store was rebuilt (an empty `logs` table, three more columns on `errors`) and the recording scripts now carry `logs.jsonl`, for the next recording. The system prompt of `ask` is unchanged, because the recorded evaluation ran with it; `describe` lists the `logs` table. With it the text passed the 4,000 characters a query's result may have, on a store with meetings, tasks and a session that continues another, and lost the end of its last table: `describe` is no longer cut at any length. The log file is never trimmed. The privacy gate has no rules for cookies, basic-auth headers or secrets in URL queries, which logs are likely to hold.
 
 **Cut for now**
 

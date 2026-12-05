@@ -15,16 +15,18 @@ def parser() -> argparse.ArgumentParser:
         description="A local memory for building apps with Claude Code.")
     p.add_argument("--repo", metavar="DIR", help="git work tree (default: the one containing the current directory)")
     p.add_argument("--store", metavar="DIR", help="tables and links (default: <repo>/.echtpy)")
-    p.add_argument("--log", metavar="DIR", help="error log and run log (default: <repo>/.echtpy-log)")
+    p.add_argument("--log", metavar="DIR", help="the app's errors and log records, and the run log (default: <repo>/.echtpy-log)")
     p.add_argument("--transcripts", metavar="DIR",
                    help="Claude Code projects directory (default: $CLAUDE_CONFIG_DIR/projects or ~/.claude/projects)")
     p.add_argument("--recorded-root", metavar="PATH",
                    help="absolute path the repo had when the transcripts were recorded (default: the repo's real path)")
     sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
-    ing = sub.add_parser("ingest", help="rebuild tables and links from transcripts, git and the error log")
+    ing = sub.add_parser("ingest", help="rebuild tables and links from transcripts, git and the app's errors and log records")
     ing.add_argument("--json", action="store_true", help="print the summary as one JSON object")
-    w = sub.add_parser("why", help="walk from a line, commit, error or text back to the session and its prompts")
-    w.add_argument("target", help='file:line, a commit hash or prefix, err_<id> or "error", task_<id>, or text')
+    w = sub.add_parser("why", help="walk from a line, commit, error, log record or text back to the session and "
+                                   "its prompts")
+    w.add_argument("target", help='file:line, a commit hash or prefix, err_<id> or "error", log_<id> or "log", '
+                                  'task_<id>, or text')
     w.add_argument("--json", action="store_true", help="print the whole answer as one JSON object")
     w.add_argument("--sql", action="store_true", help="answer from the Parquet tables alone, without the links file")
     w.add_argument("--show-query", action="store_true", help="print the queries and parameters behind the answer")

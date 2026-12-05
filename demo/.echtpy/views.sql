@@ -11,6 +11,7 @@ CREATE OR REPLACE VIEW commit_files AS SELECT * FROM '.echtpy/tables/commit_file
 CREATE OR REPLACE VIEW commit_sessions AS SELECT * FROM '.echtpy/tables/commit_sessions.parquet';
 CREATE OR REPLACE VIEW session_continues AS SELECT * FROM '.echtpy/tables/session_continues.parquet';
 CREATE OR REPLACE VIEW errors AS SELECT * FROM '.echtpy/tables/errors.parquet';
+CREATE OR REPLACE VIEW logs AS SELECT * FROM '.echtpy/tables/logs.parquet';
 CREATE OR REPLACE VIEW meetings AS SELECT * FROM '.echtpy/tables/meetings.parquet';
 CREATE OR REPLACE VIEW segments AS SELECT * FROM '.echtpy/tables/segments.parquet';
 CREATE OR REPLACE VIEW tasks AS SELECT * FROM '.echtpy/tables/tasks.parquet';

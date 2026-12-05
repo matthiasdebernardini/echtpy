@@ -83,7 +83,7 @@ def blame(repo, sha: str | None, file: str | None, line: int | None, dirty: bool
     return blamed(blame_lines(repo, sha, file, [line]).get(line), dirty, ran)
 
 
-def _text(v, required: bool = False) -> str | None:
+def text(v, required: bool = False) -> str | None:
     if v is None and not required:
         return None
     if not isinstance(v, str):
@@ -93,17 +93,24 @@ def _text(v, required: bool = False) -> str | None:
     return v.encode("utf-8", "backslashreplace").decode()
 
 
-def _line(v) -> int:
+def line(v) -> int:
     # bool is an int to Python, and the column is a 32-bit INTEGER.
     if isinstance(v, bool) or not isinstance(v, int) or not -2**31 <= v < 2**31:
         raise ValueError(f"not a line number: {v!r}")
     return v
 
 
-def parse(text: str, lineno: int) -> dict:
+def integer(v, bits: int) -> int | None:
+    """An optional whole number that fits a signed column of this many bits."""
+    if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not -2**(bits - 1) <= v < 2**(bits - 1)):
+        raise ValueError(f"not a {bits}-bit integer: {v!r}")
+    return v
+
+
+def parse(raw: str, lineno: int) -> dict:
     """One log line to a row without blame. Raises ValueError, KeyError or TypeError on
     anything malformed, so a bad line is skipped and never stops the ingest."""
-    r = json.loads(text)
+    r = json.loads(raw)
     if not isinstance(r, dict):
         raise ValueError("not an object")
     if not isinstance(r.get("dirty"), bool):
@@ -112,15 +119,17 @@ def parse(text: str, lineno: int) -> dict:
     if not isinstance(raw_frames, list) or not all(isinstance(f, dict) for f in raw_frames):
         raise ValueError("frames is not a list of objects")
     # A frame keeps the keys it was logged with: "text" is there whenever the hook wrote it.
-    frames = [{"file": _text(f["file"], required=True), "line": _line(f["line"]), "function": _text(f.get("function")),
-               **({"text": _text(f["text"])} if "text" in f else {})} for f in raw_frames]
+    frames = [{"file": text(f["file"], required=True), "line": line(f["line"]), "function": text(f.get("function")),
+               **({"text": text(f["text"])} if "text" in f else {})} for f in raw_frames]
     inner = frames[-1] if frames else {}
     return {
-        "error_id": _text(r["id"], required=True), "occurred_at": utc(_text(r["ts"], required=True)),
-        "exc_type": _text(r.get("type")), "message": _text(r.get("message")),
+        "error_id": text(r["id"], required=True), "occurred_at": utc(text(r["ts"], required=True)),
+        "exc_type": text(r.get("type")), "message": text(r.get("message")),
         "file": inner.get("file"), "line": inner.get("line"), "function": inner.get("function"),
         "text": inner.get("text"),  # not a column: only blame reads it
-        "git_sha": _text(r.get("sha")), "dirty": r["dirty"],
+        "git_sha": text(r.get("sha")), "dirty": r["dirty"],
+        # Absent from a line an older hook wrote.
+        "launch_id": text(r.get("launch")), "pid": integer(r.get("pid"), 32), "seq": integer(r.get("seq"), 64),
         "frames": json.dumps(frames, ensure_ascii=False), "source_line": lineno,
     }
 
@@ -129,36 +138,50 @@ BAD_LINE = (ValueError, KeyError, TypeError, OverflowError)
 ENTRY_START = '{"id": "err_'  # how the hook starts every line
 
 
-def load(con: duckdb.DuckDBPyConnection, project: Project) -> None:
-    """Fill errors from project.errors_log, if it exists, with git blame of the
-    innermost in-repo frame at the version that ran."""
-    path = project.errors_log
-    if not path.is_file():
-        return
-    rows: dict[str, dict] = {}
+def read(path, parse, entry_start: str):
+    """Each row of a log the hook appends, in file order. A bad line is skipped, and the count of
+    them is reported on stderr once the file is read."""
     skipped = 0
     with path.open(encoding="utf-8", errors="replace") as f:
-        for lineno, text in enumerate(f, 1):
-            if not text.strip():
+        for lineno, raw in enumerate(f, 1):
+            if not raw.strip():
                 continue
             try:
-                row = parse(text, lineno)
+                row = parse(raw, lineno)
             except BAD_LINE:
                 skipped += 1
                 # An app killed in mid-write leaves a cut-off line with no newline, and the next
-                # error is appended to it. That next error is whole: recover it.
+                # entry is appended to it. That next entry is whole: recover it.
                 try:
-                    row = parse(text[text.rindex(ENTRY_START, 1):], lineno)
+                    row = parse(raw[raw.rindex(entry_start, 1):], lineno)
                 except BAD_LINE:
                     continue
-            rows[row["error_id"]] = row  # a repeated id keeps its last line
-    by_file: dict[tuple, set[int]] = {}
-    for row in rows.values():
-        by_file.setdefault((row["git_sha"], row["file"]), set()).add(row["line"])
-    at = {k: blame_lines(project.repo, *k, lines) for k, lines in by_file.items()}
-    for row in rows.values():
-        hit = at[(row["git_sha"], row["file"])].get(row["line"])
-        row["blame_commit"] = blamed(hit, row["dirty"], row["text"])
-    store.upsert(con, "errors", rows.values())
+            yield row
     if skipped:
         print(f"echtpy: skipped {skipped} malformed line(s) in {path.name}", file=sys.stderr)
+
+
+def blame_rows(repo, rows, asked: dict[tuple, tuple[str, str] | None]) -> None:
+    """Set each row's blame_commit from its git_sha, file, line, dirty and text. asked holds git's
+    answer, or None, for every (sha, file, line) asked before, so a line is asked once however many
+    rows or batches name it; the lines still unknown go to git in one call per (sha, file)."""
+    new: dict[tuple, set[int]] = {}
+    for row in rows:
+        if (row["git_sha"], row["file"], row["line"]) not in asked:
+            new.setdefault((row["git_sha"], row["file"]), set()).add(row["line"])
+    for (sha, file), lines in new.items():
+        found = blame_lines(repo, sha, file, lines)
+        asked.update(((sha, file, n), found.get(n)) for n in lines)
+    for row in rows:
+        row["blame_commit"] = blamed(asked[(row["git_sha"], row["file"], row["line"])], row["dirty"], row["text"])
+
+
+def load(con: duckdb.DuckDBPyConnection, project: Project) -> None:
+    """Fill errors from project.errors_log, if it exists, with git blame of the
+    innermost in-repo frame at the version that ran."""
+    if not project.errors_log.is_file():
+        return
+    # Errors are few: read whole, so a repeated id keeps its last line.
+    rows = {r["error_id"]: r for r in read(project.errors_log, parse, ENTRY_START)}
+    blame_rows(project.repo, rows.values(), {})
+    store.upsert(con, "errors", rows.values())

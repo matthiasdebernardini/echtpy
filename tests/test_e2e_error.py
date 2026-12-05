@@ -86,6 +86,13 @@ ROUND = ("    return out\n",
          "def round_currency(amount, code):\n"
          "    return round(amount, DECIMALS[code])\n")
 FAILING = "    return round(amount, DECIMALS[code])"
+# The same two edits in a variant whose rounding logs each currency with the logging module before
+# rounding it; with no handler configured, logging's own last resort prints a warning to stderr.
+TABLE_LOGGED = (TABLE[0], '"""Invoice totals, one per currency."""\nimport logging\n\nlog = logging.getLogger("tally")\n\n'
+                '# Decimal places per currency.\nDECIMALS = {"USD": 2, "EUR": 2}\n')
+LOGGING = '    log.warning("rounding %s %s", amount, code)'
+ROUND_LOGGED = (ROUND[0], ROUND[1].replace("def round_currency(amount, code):\n",
+                                           f"def round_currency(amount, code):\n{LOGGING}\n"))
 # S3's fix.
 FIX_TABLE = ('DECIMALS = {"USD": 2, "EUR": 2}\n', 'DECIMALS = {"USD": 2, "EUR": 2, "JPY": 0}\n')
 FIX_ROUND = ("    return round(amount, DECIMALS[code])\n", "    return round(amount, DECIMALS.get(code, 2))\n")
@@ -167,7 +174,7 @@ def lineno(text: str, needle: str) -> int:
     return n
 
 
-def build(tmp_path: Path, caught: bool) -> App:
+def build(tmp_path: Path, caught: bool, logged: bool = False) -> App:
     """Steps 1 to 3: the app at C1, init through the command line, and sessions S1 and S2."""
     (tmp_path / "no-config").mkdir()
     env = {k: v for k, v in os.environ.items() if k != "ECHTPY_LOG"}
@@ -208,8 +215,8 @@ def build(tmp_path: Path, caught: bool) -> App:
     s2 = Transcript(S2, cwd=cwd, start=datetime(2026, 12, 6, 15, 0, 0))
     app.runs["S2"] = s2.prompt(P2)
     s2.assistant([text_block("Adding a table of decimal places.")])
-    app.edit(s2, "tally/invoice.py", TABLE)
-    app.tool_calls["round"] = app.edit(s2, "tally/invoice.py", ROUND)
+    app.edit(s2, "tally/invoice.py", TABLE_LOGGED if logged else TABLE)
+    app.tool_calls["round"] = app.edit(s2, "tally/invoice.py", ROUND_LOGGED if logged else ROUND)
     app.commit_in(s2, "C3", "round totals per currency", print_hash=False)
     s2.assistant([text_block("Totals are rounded per currency.")])
     s2.write(app.transcripts)
@@ -276,7 +283,7 @@ def check_answer(app: App, a: dict, error: dict) -> None:
     assert a["error"] | {"time": None} == {
         "id": error["id"], "time": None, "type": "KeyError", "message": "'JPY'", "sha": app.commits["C3"],
         "dirty": False, "file": "tally/invoice.py", "line": error["frames"][-1]["line"],
-        "function": "round_currency", "frames": error["frames"]}
+        "function": "round_currency", "frames": error["frames"], "logged_before": {"count": 0, "records": []}}
     assert a["line"] == {"path": "tally/invoice.py", "number": error["frames"][-1]["line"], "text": FAILING,
                          "commit": app.commits["C3"]}
     assert a["commit"]["hash"] == app.commits["C3"]
@@ -305,8 +312,10 @@ def test_error_leads_back_to_commit_session_and_prompt(tmp_path, caught):
     (line,) = app.log.read_text().splitlines()
     error = json.loads(line)
     assert error["id"].startswith("err_") and len(error["id"]) == 14
-    assert error | {"id": None, "ts": None} == {"id": None, "ts": None, "type": "KeyError", "message": "'JPY'",
-                                                "sha": app.commits["C3"], "dirty": False, "frames": frames(app)}
+    assert error["launch"].startswith("launch_") and error["pid"] > 0 and error["seq"] >= 1
+    assert error | {"id": None, "ts": None, "launch": None, "pid": None, "seq": None} == {
+        "id": None, "ts": None, "type": "KeyError", "message": "'JPY'", "sha": app.commits["C3"], "dirty": False,
+        "launch": None, "pid": None, "seq": None, "frames": frames(app)}
 
     # Step 5: ingest, then why, on both engines and from the line and the message too.
     app.echtpy("ingest")
@@ -347,3 +356,52 @@ def test_error_leads_back_to_commit_session_and_prompt(tmp_path, caught):
     now = why(app, failing)
     assert now["line"]["text"] == FIX_ROUND[1].rstrip("\n")
     assert (now["commit"]["hash"], now["session"]["id"]) == (app.commits["C4"], S3)
+
+
+def test_what_the_app_logged_before_it_crashed_leads_back_to_the_logging_line(tmp_path):
+    """The same app, whose rounding logs each currency with logging and then fails on JPY: why error
+    lists the three records, and why log walks from the last to the session that wrote the line."""
+    app = build(tmp_path, caught=False, logged=True)
+    run = app.tally()
+    assert run.returncode == 1
+    assert run.stderr.startswith("rounding 10.005 USD\nrounding 3.333 EUR\nrounding 500.0 JPY\nTraceback")
+    records = [json.loads(x) for x in (app.repo / ".echtpy-log" / "logs.jsonl").read_text().splitlines()]
+    (error,) = [json.loads(x) for x in app.log.read_text().splitlines()]
+    invoice = app.git("show", f"{app.commits['C3']}:tally/invoice.py")
+    line = lineno(invoice, LOGGING)
+    assert [(r["message"], r["file"], r["line"], r["text"], r["launch"], r["pid"]) for r in records] == [
+        (f"rounding {a} {c}", "tally/invoice.py", line, LOGGING.strip(), error["launch"], error["pid"])
+        for a, c in (("10.005", "USD"), ("3.333", "EUR"), ("500.0", "JPY"))]
+    assert [r["seq"] for r in records] == [error["seq"] - 3, error["seq"] - 2, error["seq"] - 1]
+
+    app.echtpy("ingest")
+    a = why(app, "error")
+    assert why(app, "error", "--sql") == a
+    before = a["error"]["logged_before"]
+    assert before["count"] == 3 and [r["id"] for r in before["records"]] == [r["id"] for r in records]
+    text = app.echtpy("why", "error").splitlines()
+    i = text.index("Log records the same run of the app wrote before the error: the last 3 of 3, oldest first")
+    assert [x.split("  ", 2)[2] for x in text[i + 1:i + 4]] == [
+        f"WARNING tally: rounding {a} {c}  at tally/invoice.py:{line}  {r['id']}"
+        for (a, c), r in zip((("10.005", "USD"), ("3.333", "EUR"), ("500.0", "JPY")), records)]
+
+    for flags in ([], ["--sql"]):
+        g = why(app, "log", *flags)
+        assert g["log"]["id"] == records[-1]["id"] and g["log"]["message"] == "rounding 500.0 JPY"
+        assert g["line"] == {"path": "tally/invoice.py", "number": line, "text": LOGGING, "commit": app.commits["C3"]}
+        assert (g["commit"]["hash"], g["session"]["id"]) == (app.commits["C3"], S2)
+        assert [(p["run_id"], p["text"], p["made_commit"]) for p in g["prompts"]] == [(app.runs["S2"], P2, True)]
+        assert g["exact_edit"]["found"] and g["exact_edit"]["tool_call_id"] == app.tool_calls["round"]
+        assert why(app, records[0]["id"], *flags)["commit"]["hash"] == app.commits["C3"]
+    out = app.echtpy("why", "log").splitlines()
+    assert out[:6] == [
+        f"Log {records[-1]['id']}  WARNING tally: rounding 500.0 JPY  {records[-1]['ts'][:10]} "
+        f"{records[-1]['ts'][11:16]} UTC",
+        f"  at tally/invoice.py:{line} in round_currency  (version {app.commits['C3'][:7]}, clean tree)",
+        f"  <- Commit {app.commits['C3'][:7]}  \"round totals per currency\"  2026-12-06 15:00 UTC",
+        f"  <- Session {S2[:8]}  2026-12-06, 1 prompt  (rule: commit_call_window)",
+        f"  <- Prompt 1 of 1  \"{P2}\"",
+        f"     exact edit: found (Edit, tool call {app.tool_calls['round']}, prompt 1)",
+    ]
+    hits = why(app, "rounding")["log_hits"]
+    assert [(h["id"], h["count"], h["line"]) for h in hits] == [(records[-1]["id"], 3, line)]

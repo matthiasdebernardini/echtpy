@@ -8,12 +8,22 @@ import fixture
 from echtpy import cli
 
 
+UNIQUE_LOG = "log_c0ffee0000000001"
+
+
 @pytest.fixture
 def fx(tmp_path, monkeypatch, capsys):
     # No real Claude Code history may be read: every path is given, and the default points nowhere.
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
     fx = fixture.build(tmp_path)
     fixture.add_errors(fx)
+    fixture.add_logs(fx)
+    # Every fixture log id shares its first 15 hex digits with another: one record with a unique prefix.
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(json.dumps({"id": UNIQUE_LOG, "ts": "2026-12-08T14:05:00.000+00:00", "level": "INFO", "logger": "shop",
+                            "message": "late record", "exc": None, "file": "app.py", "line": 3, "function": "<module>",
+                            "text": "from store import total", "sha": fx.commits["C5"], "dirty": False,
+                            "launch": "launch_0000000000e3", "pid": 77, "seq": 1}) + "\n")
     cli.main([*fx.args(), "ingest", "--json"])
     capsys.readouterr()
     return fx
@@ -28,12 +38,16 @@ def answer(fx, capsys, target: str, *flags: str) -> dict:
 
 
 def targets(fx) -> list[str]:
-    """Every line of every tracked file, every commit, every error and every text target the fixture knows."""
+    """Every line of every tracked file, every commit, every error, every log record and every text target
+    the fixture knows."""
     files = subprocess.run(["git", "-C", str(fx.repo), "ls-files"], capture_output=True, text=True,
                            check=True).stdout.split()
     lines = [f"{f}:{n}" for f in files for n in range(1, len((fx.repo / f).read_text().splitlines()) + 1)]
     errors = [*fixture.EXPECTED_WHY_ERRORS, "error", fixture.ERR_BLAMED[:-1]]
-    return [*lines, *fx.commits.values(), *errors, *fixture.EXPECTED_WHY_TEXT, *fixture.EXPECTED_WHY_PROMPT_COMMITS]
+    logs = [getattr(fixture, n) for n in dir(fixture) if n.startswith("LOG_")]
+    logs += ["log", UNIQUE_LOG, UNIQUE_LOG[:10], "counting", "s"]
+    return [*lines, *fx.commits.values(), *errors, *logs, *fixture.EXPECTED_WHY_TEXT,
+            *fixture.EXPECTED_WHY_PROMPT_COMMITS]
 
 
 def test_both_engines_give_the_same_answer(fx, capsys):

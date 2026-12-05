@@ -120,10 +120,21 @@ TABLES: dict[str, dict] = {
         "columns": [
             ("error_id", "VARCHAR"), ("occurred_at", "TIMESTAMP"), ("exc_type", "VARCHAR"),
             ("message", "VARCHAR"), ("file", "VARCHAR"), ("line", "INTEGER"), ("function", "VARCHAR"),
-            ("git_sha", "VARCHAR"), ("dirty", "BOOLEAN"), ("frames", "VARCHAR"),
-            ("blame_commit", "VARCHAR"), ("source_line", "INTEGER"),
+            ("git_sha", "VARCHAR"), ("dirty", "BOOLEAN"), ("launch_id", "VARCHAR"), ("pid", "INTEGER"),
+            ("seq", "BIGINT"), ("frames", "VARCHAR"), ("blame_commit", "VARCHAR"), ("source_line", "INTEGER"),
         ],
         "key": ("error_id",),
+    },
+    # Log records from <log>/logs.jsonl. The same launch_id and pid with a smaller seq is before an error.
+    "logs": {
+        "columns": [
+            ("log_id", "VARCHAR"), ("logged_at", "TIMESTAMP"), ("level", "VARCHAR"), ("logger", "VARCHAR"),
+            ("message", "VARCHAR"), ("exc", "VARCHAR"), ("file", "VARCHAR"), ("line", "INTEGER"),
+            ("function", "VARCHAR"), ("text", "VARCHAR"), ("git_sha", "VARCHAR"), ("dirty", "BOOLEAN"),
+            ("launch_id", "VARCHAR"), ("pid", "INTEGER"), ("seq", "BIGINT"), ("blame_commit", "VARCHAR"),
+            ("source_line", "INTEGER"),
+        ],
+        "key": ("log_id",),
     },
     # Meeting transcripts from <log>/meetings/*.json: one segment is one turn of one speaker.
     "meetings": {

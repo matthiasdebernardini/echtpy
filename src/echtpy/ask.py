@@ -117,6 +117,11 @@ def connect(project: Project, tables: list[str]) -> duckdb.DuckDBPyConnection:
     """An in-memory DuckDB that can read only the given tables' files, with views over them and
     file_choices, its configuration locked so no query can widen that: no other file, no glob,
     no network, no extension, no setting."""
+    # A view over a table file that is not there fails with DuckDB's own error, so say which.
+    missing = next((t for t in tables if not (project.tables / f"{t}.parquet").is_file()), None)
+    if missing:
+        raise SystemExit(f"echtpy: the store at {project.store} was built by an older echtpy and has no {missing} "
+                         "table; run echtpy ingest")
     con = duckdb.connect()
     files = {t: store.literal(str(project.tables / f"{t}.parquet")) for t in tables}
     # DuckDB adds temp_directory (.tmp under the working directory) to the readable paths, so
@@ -295,10 +300,8 @@ class Tools:
                 lines.append(f"(:{p['a']})-[:{p['t']}{' {' + ', '.join(names) + '}' if names else ''}]->(:{p['b']})")
             lines.append("")
         lines += tables  # the graph comes first where there is one
-        text = "\n".join(lines)
-        if len(text) > MAX_CHARS:
-            return text[:MAX_CHARS] + "\n[truncated]", len(lines), True
-        return text, len(lines), False
+        # Never cut, unlike a query's rows: the schema is as long as it is, and a cut would hide a table.
+        return "\n".join(lines), len(lines), False
 
     def sql(self, query: str) -> tuple[str, int, bool]:
         return _result(self.db.query(query, MAX_ROWS + 1))

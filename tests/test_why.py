@@ -10,7 +10,7 @@ import duckdb
 import pytest
 
 import fixture
-from echtpy import cli, links, project, store, why
+from echtpy import ask, cli, links, project, store, why
 
 
 @pytest.fixture
@@ -271,7 +271,7 @@ def test_error_hit(fx, capsys):
 def test_text_no_hit(fx, capsys):
     status, out, _ = run(fx, capsys, "zebra")
     assert status == 0
-    assert out == 'Text "zebra": nothing matched in prompts, commit messages, errors, meetings or tasks\n'
+    assert out == 'Text "zebra": nothing matched in prompts, commit messages, errors, log records, meetings or tasks\n'
 
 
 def test_text_cap_is_five_newest_first(fx, capsys):
@@ -678,7 +678,8 @@ def test_error_json_fields(fx, capsys):
         "message": "division by zero", "sha": fx.commits["C4"], "dirty": False,
         "file": "store.py", "line": 2, "function": "total",
         "frames": [{"file": "app.py", "line": 7, "function": "main"},
-                   {"file": "store.py", "line": 2, "function": "total"}]}
+                   {"file": "store.py", "line": 2, "function": "total"}],
+        "logged_before": {"count": 0, "records": []}}
     assert a["line"] == {"path": "store.py", "number": 2, "text": "    return sum(prices) / len(prices)",
                          "commit": fx.commits["C2"]}
     assert a["made"] == {"rule": "hash_in_output", "run_id": fx.runs["s1_prompt"],
@@ -849,3 +850,302 @@ def test_latest_error_takes_time_linear_in_the_log(fx, capsys):
     assert a["error"]["id"] == f"err_1{2999:09x}"
     assert a["ms"]["query"] < 1500
     assert "ambiguous" in user_error(fx, capsys, "err_1")
+
+
+# ---- log records ------------------------------------------------------------------------
+
+@pytest.fixture
+def fx_logs(tmp_path, monkeypatch, capsys):
+    """The fixture with add_logs()'s log records."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
+    fx = fixture.build(tmp_path)
+    fixture.add_logs(fx)
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    return fx
+
+
+def log_line(fx, id: str, sha: str, file: str | None, line: int | None, text: str | None, **extra) -> str:
+    """One more record as the hook writes it, in a launch of its own."""
+    return json.dumps({"id": id, "ts": "2026-12-08T14:05:00.000+00:00", "level": "INFO", "logger": "shop",
+                       "message": "late record", "exc": None, "file": file, "line": line,
+                       "function": "f" if file else None, "text": text, "sha": sha, "dirty": False,
+                       "launch": "launch_0000000000e3", "pid": 77, "seq": 1} | extra) + "\n"
+
+
+def both_engines(fx, capsys, target: str) -> dict:
+    """The --json answer without "engine" and "ms", which is the same from both engines."""
+    a = {k: v for k, v in answer(fx, capsys, target).items() if k not in ("engine", "ms")}
+    _, sql, _ = run(fx, capsys, target, "--json", "--sql")
+    assert {k: v for k, v in json.loads(sql).items() if k not in ("engine", "ms")} == a, target
+    return a
+
+
+def test_a_log_record_walks_to_the_commit_session_prompt_and_exact_edit(fx_logs, capsys):
+    fx = fx_logs
+    c2, c4 = fx.commits["C2"], fx.commits["C4"]
+    a = both_engines(fx, capsys, fixture.LOG_TOTAL)
+    assert a["kind"] == "log" and a["error"] is None and a["hits"] is None and a["log_hits"] is None
+    assert a["log"] == {"id": fixture.LOG_TOTAL, "time": "2026-12-07T09:59:58Z", "level": "INFO",
+                        "logger": "shop.store", "message": "summing 3 prices", "exc": None, "sha": c4,
+                        "dirty": False, "file": "store.py", "line": 2, "function": "total",
+                        "text": "return sum(prices) / len(prices)", "launch": fixture.LAUNCH_A,
+                        "pid": fixture.PID_A, "seq": 8}
+    assert a["line"] == {"path": "store.py", "number": 2, "text": "    return sum(prices) / len(prices)", "commit": c2}
+    check_commit(fx, a, "C2")
+    assert a["exact_edit"]["found"] and a["exact_edit"]["tool_call_id"] == fx.tool_calls["s1_write"]
+    for engine in ([], ["--sql"]):
+        _, out, _ = run(fx, capsys, fixture.LOG_TOTAL, *engine)
+        assert out.splitlines() == [
+            f"Log {fixture.LOG_TOTAL}  INFO shop.store: summing 3 prices  2026-12-07 09:59 UTC",
+            f"  at store.py:2 in total  (version {c4[:7]}, clean tree)",
+            f'  <- Commit {c2[:7]}  "add store"  2026-12-06 14:00 UTC',
+            f"  <- Session {fixture.S1[:8]}  2026-12-06, 2 prompts  (rule: hash_in_output)",
+            '  <- Prompt 1 of 2  "add a store module with a total function"',
+            f"     exact edit: found (Write, tool call {fx.tool_calls['s1_write']}, prompt 1)",
+            "Prompts in this session up to the commit:",
+            "  *  1. add a store module with a total function",
+            "Files the commit changed: 1",
+            "  store.py",
+            f"ids: log={fixture.LOG_TOTAL} commit={c2} session={fixture.S1} run={fx.runs['s1_prompt']}",
+        ], engine
+    # A line another session wrote: app.py:7 is C3's, and S2's edits wrote no text of it.
+    a = both_engines(fx, capsys, fixture.LOG_MAIN)
+    check_commit(fx, a, "C3")
+    assert a["exact_edit"]["reason"] == "the session edited the file 1 time but none wrote this text"
+
+
+def test_log_is_the_newest_record_and_a_record_with_no_file_stops_at_its_head(fx_logs, capsys):
+    a = both_engines(fx_logs, capsys, "log")
+    assert a["target"] == "log" and a["log"]["id"] == fixture.LOG_NO_FILE
+    assert a["log"]["file"] is None and a["line"] is None and a["commit"] is None and a["exact_edit"] is None
+    assert both_engines(fx_logs, capsys, fixture.LOG_NO_FILE) == a | {"target": fixture.LOG_NO_FILE}
+    for engine in ([], ["--sql"]):
+        _, out, _ = run(fx_logs, capsys, "log", *engine)
+        assert out.splitlines() == [
+            f"Log {fixture.LOG_NO_FILE}  DEBUG urllib3.connectionpool: Starting new HTTPS connection (1): "
+            "example.invalid:443  2026-12-08 11:30 UTC",
+            "  made by code with no file in the repo (a library), so it names no line to blame",
+            f"ids: log={fixture.LOG_NO_FILE}",
+        ]
+
+
+def test_log_prefix_unknown_ambiguous_and_text_that_only_starts_like_one(fx_logs, capsys):
+    fx = fx_logs
+    # Every fixture id shares its first 15 hex digits with another, so a unique prefix needs a record of its own.
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(log_line(fx, "log_c0ffee0000000001", fx.commits["C5"], "app.py", 3, "from store import total"))
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = both_engines(fx, capsys, "log_c0ffee")
+    assert a["target"] == "log_c0ffee" and a["log"]["id"] == "log_c0ffee0000000001"
+    assert a == both_engines(fx, capsys, "log_c0ffee0000000001") | {"target": "log_c0ffee"}
+    check_commit(fx, a, "C3")
+    for engine in ([], ["--sql"]):
+        assert user_error(fx, capsys, "log_00000000000000a", *engine) == (
+            "echtpy: log prefix log_00000000000000a is ambiguous: it matches 5 log records\n")
+        assert user_error(fx, capsys, "log_ff", *engine) == "echtpy: no log record log_ff in the store\n"
+        assert "--history needs a file:line target; log is a log" in user_error(fx, capsys, "log", "--history",
+                                                                                 *engine)
+    # Shaped like no id, so it is text.
+    a = answer(fx, capsys, "log_level")
+    assert a["kind"] == "text" and a["hits"] == [] and a["log_hits"] == []
+
+
+def test_no_log_records_at_all(fx, capsys):
+    for engine in ([], ["--sql"]):
+        assert user_error(fx, capsys, "log", *engine) == "echtpy: no log records in the store\n"
+
+
+def test_a_log_record_blamed_on_a_commit_that_was_amended_away_says_so(fx, capsys):
+    old = fixture._commit(fx.repo, {"late.py": "import logging\nlogging.warning('late')\n"}, "add late",
+                          datetime(2026, 12, 8, 14, 0, tzinfo=UTC))
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(log_line(fx, "log_00000000000000e3", old, "late.py", 2, "logging.warning('late')"))
+    fixture._git(fx.repo, "commit", "-q", "--amend", "-m", "add late, reworded")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = both_engines(fx, capsys, "log")
+    assert a["commit"] is None and a["line"] is None and a["log"]["blame_gone"] == old
+    for engine in ([], ["--sql"]):
+        _, out, _ = run(fx, capsys, "log", *engine)
+        assert out.splitlines() == [
+            "Log log_00000000000000e3  INFO shop: late record  2026-12-08 14:05 UTC",
+            f"  at late.py:2 in f  (version {old[:7]}, clean tree)",
+            f"  the line was committed in {old[:7]}, which is no longer in the history (amended or rebased since "
+            "the record), so no session can be named",
+            "ids: log=log_00000000000000e3",
+        ], engine
+
+
+def test_an_error_lists_what_its_run_logged_before_it(fx_logs, capsys):
+    fx = fx_logs
+    a = both_engines(fx, capsys, fixture.ERR_BLAMED)
+    before = a["error"]["logged_before"]
+    # Not the record after it, nor the forked child's, nor the other launch's.
+    assert before["count"] == 3
+    assert [r["id"] for r in before["records"]] == fixture.LOGS_BEFORE_BLAMED[::-1]
+    assert before["records"][0] == {"id": fixture.LOG_MAIN, "time": "2026-12-07T09:59:57Z", "level": "INFO",
+                                    "logger": "shop", "message": "pricing 3 items", "exc": None, "file": "app.py",
+                                    "line": 7}
+    c2, c4 = fx.commits["C2"], fx.commits["C4"]
+    for engine in ([], ["--sql"]):
+        _, out, _ = run(fx, capsys, fixture.ERR_BLAMED, *engine)
+        assert out.splitlines() == [
+            "Error err_00000000a1  ZeroDivisionError: division by zero  2026-12-07 10:00 UTC",
+            f"  at store.py:2 in total  (version {c4[:7]}, clean tree)",
+            f'  <- Commit {c2[:7]}  "add store"  2026-12-06 14:00 UTC',
+            f"  <- Session {fixture.S1[:8]}  2026-12-06, 2 prompts  (rule: hash_in_output)",
+            '  <- Prompt 1 of 2  "add a store module with a total function"',
+            f"     exact edit: found (Write, tool call {fx.tool_calls['s1_write']}, prompt 1)",
+            "Frames inside the repo, outermost first:",
+            "  app.py:7 in main",
+            "  store.py:2 in total",
+            "Log records the same run of the app wrote before the error: the last 3 of 3, oldest first",
+            f"  09:59:57 UTC  INFO shop: pricing 3 items  at app.py:7  {fixture.LOG_MAIN}",
+            f"  09:59:58 UTC  INFO shop.store: summing 3 prices  at store.py:2  {fixture.LOG_TOTAL}",
+            f"  09:59:59 UTC  WARNING shop.store: summing 0 prices  at store.py:2  {fixture.LOG_TOTAL_AGAIN}",
+            "Prompts in this session up to the commit:",
+            "  *  1. add a store module with a total function",
+            "Files the commit changed: 1",
+            "  store.py",
+            f"ids: error={fixture.ERR_BLAMED} commit={c2} session={fixture.S1} run={fx.runs['s1_prompt']}",
+        ], engine
+    # An error an older hook wrote names no launch, so nothing can be said of what came before it.
+    a = both_engines(fx, capsys, fixture.ERR_UNKNOWN)
+    assert a["error"]["logged_before"] is None
+
+
+def test_the_last_five_records_before_an_error_and_the_count_of_all(fx, capsys):
+    with (fx.log / "logs.jsonl").open("a") as f:
+        for seq in range(1, 10):
+            f.write(log_line(fx, f"log_{seq:016x}", fx.commits["C4"], "store.py", 2, "return sum(prices) / len(prices)",
+                             launch=fixture.LAUNCH_A, pid=fixture.PID_A, seq=seq, message=f"step {seq}",
+                             ts=f"2026-12-07T09:59:{50 + seq:02d}.000+00:00"))
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    before = both_engines(fx, capsys, fixture.ERR_BLAMED)["error"]["logged_before"]
+    assert before["count"] == 9
+    assert [r["message"] for r in before["records"]] == [f"step {n}" for n in range(5, 10)]
+    _, out, _ = run(fx, capsys, fixture.ERR_BLAMED)
+    assert "Log records the same run of the app wrote before the error: the last 5 of 9, oldest first" in out
+
+
+def test_text_search_finds_log_records_apart_from_the_hits(fx, capsys):
+    want = {t: answer(fx, capsys, t)["hits"] for t in fixture.EXPECTED_WHY_TEXT}
+    fixture.add_logs(fx)
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    for target, hits in want.items():
+        # Logs never take a place among the hits, however new they are.
+        assert answer(fx, capsys, target)["hits"] == hits, target
+    # Two records from one call site, the newest first, are one log hit.
+    a = both_engines(fx, capsys, "counting")
+    assert a["hits"] == [] and a["log_hits"] == [
+        {"id": fixture.LOG_AFTER, "time": "2026-12-07T10:00:00Z", "level": "INFO", "logger": "shop.store",
+         "message": "counting 0 items", "exc": None, "file": "store.py", "line": 6, "count": 2}]
+    _, out, _ = run(fx, capsys, "counting")
+    assert out.splitlines() == [
+        'Text "counting": nothing matched in prompts, commit messages, errors, meetings or tasks',
+        "Log records: 1 hit, one per place that logged them, newest first",
+        f"  Log {fixture.LOG_AFTER}  INFO shop.store: counting 0 items  2026-12-07 10:00 UTC",
+        "    at store.py:6, 2 records",
+    ]
+    # At most two, the newest places first; a record with no file is its own place.
+    a = both_engines(fx, capsys, "s")
+    assert [h["id"] for h in a["log_hits"]] == [fixture.LOG_NO_FILE, fixture.LOG_LATER]
+    _, out, _ = run(fx, capsys, "s")
+    lines = out.splitlines()
+    assert lines[-5:] == [
+        "Log records: 2 hits, one per place that logged them, newest first",
+        f"  Log {fixture.LOG_NO_FILE}  DEBUG urllib3.connectionpool: Starting new HTTPS connection (1): "
+        "example.invalid:443  2026-12-08 11:30 UTC",
+        "    1 record",
+        f"  Log {fixture.LOG_LATER}  INFO shop: imported store  2026-12-08 11:30 UTC",
+        "    at app.py:3, 1 record",
+    ]
+    assert lines[0].startswith('Text "s": 5 hits, newest first')
+    # A text target with hits and no log record: its output is as it was.
+    a = answer(fx, capsys, "show total")
+    assert a["log_hits"] == []
+    _, out, _ = run(fx, capsys, "show total")
+    assert "Log records" not in out
+
+
+def test_an_old_store_says_to_ingest_again(fx, capsys):
+    (fx.store / "tables" / "logs.parquet").unlink()
+    for engine in ([], ["--sql"]):
+        err = user_error(fx, capsys, "error", *engine)
+        assert err == (f"echtpy: the store at {fx.store} was built by an older echtpy and has no logs table; "
+                       "run echtpy ingest\n")
+    proj = project.resolve(repo=fx.repo, store=fx.store, log=fx.log, transcripts=fx.transcripts,
+                           recorded_root=fx.recorded_root)
+    with pytest.raises(SystemExit, match="older echtpy and has no logs table; run echtpy ingest"):
+        ask.connect(proj, ask.VISIBLE_TABLES)
+
+
+def test_two_records_from_one_line_with_two_levels_are_one_hit(fx_logs, capsys):
+    # LOG_TOTAL (INFO) and LOG_TOTAL_AGAIN (WARNING) both come from store.py:2.
+    a = both_engines(fx_logs, capsys, "summing")
+    assert [(h["id"], h["level"], h["file"], h["line"], h["count"]) for h in a["log_hits"]] == [
+        (fixture.LOG_TOTAL_AGAIN, "WARNING", "store.py", 2, 2)]
+
+
+def test_records_with_no_file_are_one_hit_per_level_logger_and_message(fx, capsys):
+    sha = fx.commits["C5"]
+    with (fx.log / "logs.jsonl").open("a") as f:
+        for n, message in enumerate(["retrying the upload", "retrying the upload", "retrying the download"], 1):
+            f.write(log_line(fx, f"log_{n:016x}", sha, None, None, None, level="WARNING", logger="urllib3",
+                             message=message, seq=n, ts=f"2026-12-08T14:05:0{n}.000+00:00"))
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = both_engines(fx, capsys, "retrying")
+    assert [(h["id"], h["message"], h["file"], h["count"]) for h in a["log_hits"]] == [
+        (f"log_{3:016x}", "retrying the download", None, 1), (f"log_{2:016x}", "retrying the upload", None, 2)]
+
+
+def test_an_error_with_no_frame_in_the_repo_still_lists_what_its_run_logged_before_it(fx, capsys):
+    sha = fx.commits["C5"]
+    with (fx.log / "logs.jsonl").open("a") as f:
+        for seq in (1, 2):
+            f.write(log_line(fx, f"log_{seq:016x}", sha, None, None, None, message=f"step {seq}", seq=seq,
+                             ts=f"2026-12-08T14:05:0{seq}.000+00:00"))
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps({"id": "err_00000000e1", "ts": "2026-12-08T14:05:03Z", "type": "OSError",
+                            "message": "disk full", "sha": sha, "dirty": False, "launch": "launch_0000000000e3",
+                            "pid": 77, "seq": 3, "frames": []}) + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = both_engines(fx, capsys, "err_00000000e1")
+    assert a["error"]["file"] is None
+    before = a["error"]["logged_before"]
+    assert before["count"] == 2 and [r["id"] for r in before["records"]] == [f"log_{1:016x}", f"log_{2:016x}"]
+    for engine in ([], ["--sql"]):
+        _, out, _ = run(fx, capsys, "err_00000000e1", *engine)
+        lines = out.splitlines()
+        i = lines.index("Log records the same run of the app wrote before the error: the last 2 of 2, oldest first")
+        assert lines[i + 1:i + 3] == [f"  14:05:01 UTC  INFO shop: step 1  log_{1:016x}",
+                                      f"  14:05:02 UTC  INFO shop: step 2  log_{2:016x}"], engine
+
+
+def test_a_records_exc_is_searched_and_shown(fx, capsys):
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(log_line(fx, "log_00000000000000e4", fx.commits["C5"], None, None, None, level="ERROR",
+                         message="pricing failed", exc="KeyError: 'JPY'"))
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = both_engines(fx, capsys, "JPY")
+    assert [(h["id"], h["message"], h["exc"]) for h in a["log_hits"]] == [
+        ("log_00000000000000e4", "pricing failed", "KeyError: 'JPY'")]
+    _, out, _ = run(fx, capsys, "JPY")
+    assert ("  Log log_00000000000000e4  ERROR shop: pricing failed  (KeyError: 'JPY')  2026-12-08 14:05 UTC"
+            in out.splitlines())
+
+
+def test_show_query_log_pastes_run_in_duckdb(fx_logs, capsys):
+    for engine in [[], ["--sql"]]:
+        assert fixture.LOG_NO_FILE in duckdb_pastes(fx_logs, capsys, "log", *engine)
+        assert fixture.LOG_TOTAL in duckdb_pastes(fx_logs, capsys, fixture.LOG_TOTAL, *engine)
+        got = duckdb_pastes(fx_logs, capsys, fixture.ERR_BLAMED, *engine)
+        assert all(r in got for r in fixture.LOGS_BEFORE_BLAMED)
+        assert fixture.LOG_TOTAL_AGAIN in duckdb_pastes(fx_logs, capsys, "summing", *engine)

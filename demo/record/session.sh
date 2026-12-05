@@ -75,6 +75,8 @@ echtpy tasks > /out/tasks.txt
 
 git bundle create /out/app.bundle --all
 cp .echtpy-log/errors.jsonl /out/errors.jsonl
+# Only an app that logs with Python's logging has this file.
+if [[ -f .echtpy-log/logs.jsonl ]]; then cp .echtpy-log/logs.jsonl /out/logs.jsonl; fi
 cp -r .echtpy-log/meetings /out/meetings
 cp .echtpy-log/tasks.jsonl /out/tasks.jsonl
 cp -r "$CLAUDE_CONFIG_DIR/projects" /out/projects

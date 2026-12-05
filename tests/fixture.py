@@ -31,6 +31,18 @@ so it blames C2. err_00000000b2 names a sha the repo does not have.
 add_errors() appends two more, which build() leaves out so the counts above hold:
 err_00000000c3 ran at C5 with uncommitted changes and failed in store.py line 6, which
 C4 wrote; err_00000000d4 ran at C5 with no frame inside the repo.
+
+Log records: err_00000000a1 was raised in LAUNCH_A by process PID_A as its seq 10. add_logs()
+appends log records, which build() leaves out, all on lines whose commits are known:
+  LAUNCH_A, PID_A, before the error (seq 7 to 9), the ones "why error" lists, newest first
+  LOG_TOTAL_AGAIN, LOG_TOTAL, LOG_MAIN:
+    LOG_MAIN         app.py:7    by C3 (S2)   seq 7
+    LOG_TOTAL        store.py:2  by C2 (S1)   seq 8, one call site with two messages
+    LOG_TOTAL_AGAIN  store.py:2  by C2 (S1)   seq 9
+  LOG_AFTER    LAUNCH_A, PID_A, seq 11: after the error, not listed.     store.py:6 by C4 (S3)
+  LOG_CHILD    LAUNCH_A, PID_CHILD (a forked child), seq 8: not listed.  store.py:6 by C4 (S3)
+  LOG_LATER    LAUNCH_B at C5.                                           app.py:3 by C3 (S2)
+  LOG_NO_FILE  LAUNCH_B at C5, made by a library: no file, so no commit.
 """
 import json
 import os
@@ -56,6 +68,17 @@ ERR_UNKNOWN = "err_00000000b2"
 ERR_DIRTY = "err_00000000c3"
 ERR_NO_FRAME = "err_00000000d4"
 UNKNOWN_SHA = "0123456789abcdef0123456789abcdef01234567"
+LAUNCH_A = "launch_0000000000a1"
+LAUNCH_B = "launch_0000000000b2"
+PID_A, PID_CHILD = 4242, 4243
+LOG_MAIN = "log_00000000000000a1"
+LOG_TOTAL = "log_00000000000000a2"
+LOG_TOTAL_AGAIN = "log_00000000000000a3"
+LOG_AFTER = "log_00000000000000a4"
+LOG_CHILD = "log_00000000000000a5"
+LOG_LATER = "log_00000000000000b1"
+LOG_NO_FILE = "log_00000000000000b2"
+LOGS_BEFORE_BLAMED = [LOG_TOTAL_AGAIN, LOG_TOTAL, LOG_MAIN]  # newest first
 
 APP_V1 = '''import sys
 
@@ -105,6 +128,7 @@ EXPECTED_TABLES = {
     "commit_sessions": 3,   # C2, C3, C4
     "session_continues": 1, # S2 -> S1
     "errors": 2,
+    "logs": 0,              # add_logs() appends them
     "meetings": 0,          # the fixture adds no meeting transcripts or tasks
     "segments": 0,
     "tasks": 0,
@@ -335,6 +359,7 @@ def build(root: Path) -> Fixture:
     errors = [
         {"id": ERR_BLAMED, "ts": "2026-12-07T10:00:00Z", "type": "ZeroDivisionError",
          "message": "division by zero", "sha": c["C4"], "dirty": False,
+         "launch": LAUNCH_A, "pid": PID_A, "seq": 10,
          "frames": [{"file": "app.py", "line": 7, "function": "main"},
                     {"file": "store.py", "line": 2, "function": "total"}]},
         {"id": ERR_UNKNOWN, "ts": "2026-12-07T11:00:00Z", "type": "ValueError",
@@ -357,3 +382,32 @@ def add_errors(fx: Fixture) -> None:
     ]
     with (fx.log / "errors.jsonl").open("a") as f:
         f.write("".join(json.dumps(e) + "\n" for e in errors))
+
+
+def add_logs(fx: Fixture) -> None:
+    """Append the log records the docstring lists, written as the hook writes them."""
+    def rec(id, ts, level, logger, message, file, line, function, text, sha, launch, pid, seq):
+        return {"id": id, "ts": ts, "level": level, "logger": logger, "message": message, "exc": None,
+                "file": file, "line": line, "function": function, "text": text, "sha": sha, "dirty": False,
+                "launch": launch, "pid": pid, "seq": seq}
+    c4, c5 = fx.commits["C4"], fx.commits["C5"]
+    main = ("app.py", 7, "main", 'print("shop", total([float(a) for a in sys.argv[1:]]))')
+    total = ("store.py", 2, "total", "return sum(prices) / len(prices)")
+    count = ("store.py", 6, "count", "return len(items)")
+    logs = [
+        rec(LOG_MAIN, "2026-12-07T09:59:57.000+00:00", "INFO", "shop", "pricing 3 items", *main, c4, LAUNCH_A, PID_A, 7),
+        rec(LOG_CHILD, "2026-12-07T09:59:57.500+00:00", "INFO", "shop.store", "child counting 3 items", *count, c4,
+            LAUNCH_A, PID_CHILD, 8),
+        rec(LOG_TOTAL, "2026-12-07T09:59:58.250+00:00", "INFO", "shop.store", "summing 3 prices", *total, c4,
+            LAUNCH_A, PID_A, 8),
+        rec(LOG_TOTAL_AGAIN, "2026-12-07T09:59:59.500+00:00", "WARNING", "shop.store", "summing 0 prices", *total, c4,
+            LAUNCH_A, PID_A, 9),
+        rec(LOG_AFTER, "2026-12-07T10:00:00.000+00:00", "INFO", "shop.store", "counting 0 items", *count, c4,
+            LAUNCH_A, PID_A, 11),
+        rec(LOG_LATER, "2026-12-08T11:30:00.000+00:00", "INFO", "shop", "imported store", "app.py", 3, "<module>",
+            "from store import total", c5, LAUNCH_B, 5150, 1),
+        rec(LOG_NO_FILE, "2026-12-08T11:30:01.000+00:00", "DEBUG", "urllib3.connectionpool",
+            "Starting new HTTPS connection (1): example.invalid:443", None, None, None, None, c5, LAUNCH_B, 5150, 2),
+    ]
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write("".join(json.dumps(r) + "\n" for r in logs))

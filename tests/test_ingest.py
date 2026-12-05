@@ -167,3 +167,28 @@ def test_command_line_output(fx):
     assert out["nodes"] == fx.nodes
     assert out["relationships"] == fx.relationships
     assert {"transcripts", "git", "errors", "links", "publish", "total"} <= set(out["seconds"])
+
+
+def test_log_records_are_counted_and_a_rebuild_adds_none(fx, capsys):
+    fixture.add_logs(fx)
+    first = ingest(fx, capsys)
+    assert first["tables"] == fx.tables | {"logs": 7}
+    # Log records are a table only: the graph is what it is without them.
+    assert (first["nodes"], first["relationships"]) == (fx.nodes, fx.relationships)
+    c = fx.commits
+    assert rows(fx, "SELECT log_id, blame_commit FROM logs ORDER BY 1") == [
+        (fixture.LOG_MAIN, c["C3"]), (fixture.LOG_TOTAL, c["C2"]), (fixture.LOG_TOTAL_AGAIN, c["C2"]),
+        (fixture.LOG_AFTER, c["C4"]), (fixture.LOG_CHILD, c["C4"]), (fixture.LOG_LATER, c["C3"]),
+        (fixture.LOG_NO_FILE, None)]
+    assert rows(fx, "SELECT error_id, launch_id, pid, seq FROM errors ORDER BY 1") == [
+        (fixture.ERR_BLAMED, fixture.LAUNCH_A, fixture.PID_A, 10), (fixture.ERR_UNKNOWN, None, None, None)]
+    # Before the error: the same launch and process, a smaller seq.
+    assert [r[0] for r in rows(fx, f"""SELECT l.log_id FROM logs l JOIN errors e USING (launch_id, pid)
+                                     WHERE e.error_id = '{fixture.ERR_BLAMED}' AND l.seq < e.seq
+                                     ORDER BY l.seq DESC""")] == fixture.LOGS_BEFORE_BLAMED
+    before = digests(fx)
+    assert ingest(fx, capsys) == first
+    assert digests(fx) == before
+    shutil.rmtree(fx.store)
+    assert ingest(fx, capsys) == first
+    assert digests(fx) == before

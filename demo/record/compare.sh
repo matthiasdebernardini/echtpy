@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the comparison: TRIALS trials of each arm in ARMS (default "echtpy git told instructed": echtpy
-# with the notes as recorded, git alone, echtpy with the notes `echtpy init` writes today, which say
+# with the notes as recorded, git alone, echtpy with the one line added to the recorded notes that says
 # when to ask, and git alone with one note that says when to ask with git blame and git log, the
 # control for the told arm's instruction), every agent given demo/record/compare-prompt.txt. Each trial is three fresh containers
 # from the image record.sh builds: prepare (reads demo/), the agent (sees only the prepared repo and

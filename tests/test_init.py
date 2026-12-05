@@ -41,14 +41,14 @@ def hook(p: Project) -> Path:
 def test_block_is_short_and_names_the_commands():
     lines = BLOCK.splitlines()
     assert lines[0] == "<!-- echtpy:start -->" and lines[-1] == "<!-- echtpy:end -->"
-    assert 8 <= len(lines) <= 16
+    assert 8 <= len(lines) <= 17
     for must in ("echtpy ingest", "echtpy why", "--json", "--history", "task_",
                  "echtpy meetings", "echtpy tasks", ".echtpy/tables/",
                  "duckdb -init .echtpy/views.sql",
                  "relate query --database .echtpy/links.rl --read-only", "by hand",
                  "import echtpy_hook", ".echtpy-log/errors.jsonl",
                  "echtpy_hook.record(*sys.exc_info())", "echtpy why error",
-                 "Edit and Write tools"):
+                 ".echtpy-log/logs.jsonl", "echtpy why log", "log_<id>", "Edit and Write tools"):
         assert must in BLOCK
     # When to ask, not only what is there: an agent that is not told this may never ask.
     assert ("- Before you change or remove an error, a check or a limit that is already in the code, ask why it "
@@ -191,11 +191,12 @@ def rust(p: Project) -> None:
     (p.repo / "src" / "main.rs").write_text("fn main() {}\n")
 
 
-def test_block_without_python_has_one_hook_bullet_instead_of_two():
+def test_block_without_python_has_one_hook_bullet_instead_of_three():
     assert "import echtpy_hook" in BLOCK and "import echtpy_hook" not in RUST_BLOCK
     assert "`echtpy_hook.py` must stay at the project root" not in RUST_BLOCK
-    assert "The error hook is for Python apps." in RUST_BLOCK
-    assert len(RUST_BLOCK.splitlines()) == len(BLOCK.splitlines()) - 1
+    assert ".echtpy-log/logs.jsonl" not in RUST_BLOCK
+    assert "The hook for errors and log records is for Python apps." in RUST_BLOCK
+    assert len(RUST_BLOCK.splitlines()) == len(BLOCK.splitlines()) - 2
     assert RUST_BLOCK.isascii() and BLOCK.isascii()
 
 

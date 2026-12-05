@@ -752,3 +752,21 @@ def test_nineteen_characters_of_an_exact_secret_are_not_enough(demo, monkeypatch
     monkeypatch.setenv(ENV, secret)
     append(transcript(demo), json.dumps({"type": "user", "message": {"role": "user", "content": secret[5:24]}}))
     assert scan(demo, secret_envs=[ENV]).findings == []
+
+
+def test_key_in_a_log_record_fails_on_the_raw_log_and_on_the_table(tmp_path):
+    key = anthropic_key()
+    fx = fixture.build(tmp_path / "src")
+    fixture.add_logs(fx)
+    log = fx.log / "logs.jsonl"
+    append(log, json.dumps({"id": "log_00000000000000e5", "ts": "2026-12-08T12:00:00+00:00", "level": "WARNING",
+                            "logger": "shop", "message": f"retrying with key {key}", "exc": None, "file": None, "line": None,
+                            "function": None, "text": None, "sha": None, "dirty": False, "launch": fixture.LAUNCH_B,
+                            "pid": fixture.PID_A, "seq": 99}))
+    assert_found(scan(log), "secret", log, key)
+    out = tmp_path / ".echtpy"
+    cli.main(["--repo", str(fx.repo), "--store", str(out), "--log", str(fx.log), "--transcripts", str(fx.transcripts),
+              "--recorded-root", fx.recorded_root, "ingest", "--json"])
+    report = scan(out)
+    assert_found(report, "secret", out / "tables" / "logs.parquet", key)
+    assert any(f.where.startswith("column message row ") for f in report.findings)

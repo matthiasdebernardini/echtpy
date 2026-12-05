@@ -9,7 +9,7 @@ from pathlib import Path
 class Project:
     repo: Path           # the git work tree
     store: Path          # tables/ and links.rl; rebuilt from raw, safe to delete
-    log: Path            # errors.jsonl and runs/*.jsonl, appended by echtpy's tools; raw, never in store
+    log: Path            # errors.jsonl and logs.jsonl from the hook, asks/, meetings/ and tasks.jsonl from echtpy; raw, never in store
     transcripts: Path    # a Claude Code "projects" directory
     recorded_root: Path  # the repo's absolute path when the transcripts were recorded
 
@@ -24,6 +24,10 @@ class Project:
     @property
     def errors_log(self) -> Path:
         return self.log / "errors.jsonl"
+
+    @property
+    def logs_log(self) -> Path:
+        return self.log / "logs.jsonl"
 
 
 def git_toplevel(cwd: Path) -> Path:

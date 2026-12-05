@@ -131,3 +131,17 @@ def test_publish_removes_the_ask_runs_of_an_older_recording(tmp_path):
 
     assert not (demo / ".echtpy-log" / "asks").exists()
     assert (demo / ".echtpy-log" / "errors.jsonl").exists()
+
+
+def test_publish_copies_the_log_records_and_removes_an_older_recordings(tmp_path):
+    out, demo = tmp_path / "out", tmp_path / "demo"
+    bare_recording(out)
+    (demo / ".echtpy-log").mkdir(parents=True)
+    (demo / ".echtpy-log" / "logs.jsonl").write_text('{"id": "log_000000000000000a"}\n')
+
+    publish.publish(out, demo)
+    assert not (demo / ".echtpy-log" / "logs.jsonl").exists()
+
+    (out / "logs.jsonl").write_text('{"id": "log_000000000000000b"}\n')
+    publish.publish(out, demo)
+    assert (demo / ".echtpy-log" / "logs.jsonl").read_text() == '{"id": "log_000000000000000b"}\n'

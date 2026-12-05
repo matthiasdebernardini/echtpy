@@ -2,15 +2,16 @@
 
 usage: python3 demo/record/publish.py OUT_DIR DEMO_DIR
 
-The app's git history, its error log, the staged client call (meetings/) and the tasks taken
-from it (tasks.jsonl) are copied as they are. So is every user and assistant record of each
+The app's git history, its error log, its log records (logs.jsonl, when the app wrote any), the
+staged client call (meetings/) and the tasks taken from it (tasks.jsonl) are copied as they are. So is every user and assistant record of each
 transcript. Records of the other types are kept as an outline: their type, ids, time and working
 directory, without their content. That content is Claude Code's own system prompt, its tool list
 and a copy of each request, which are not this project's to republish and are most of the bytes.
 echtpy reads only the outline of those records (to time each request and to bound each session),
 so the store built from the published transcripts has the same rows as one built from the full
-ones. recorded.json counts what was left out, and the meetings and tasks published. Meetings and
-tasks an older recording left in demo/ are removed first, so a recording without them leaves none.
+ones. recorded.json counts what was left out, and the meetings and tasks published. Log records,
+meetings and tasks an older recording left in demo/ are removed first, so a recording without them
+leaves none.
 So are the recorded echtpy ask runs (.echtpy-log/asks/): their queries ran on the older recording's
 store and cannot replay on this one, so the evaluation has to be recorded again.
 """
@@ -31,6 +32,10 @@ def publish(out: pathlib.Path, demo: pathlib.Path) -> dict:
     (demo / ".echtpy-log").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(out / "app.bundle", demo / "app.bundle")
     shutil.copyfile(out / "errors.jsonl", demo / ".echtpy-log" / "errors.jsonl")
+    logs = demo / ".echtpy-log" / "logs.jsonl"
+    logs.unlink(missing_ok=True)
+    if (out / "logs.jsonl").exists():
+        shutil.copyfile(out / "logs.jsonl", logs)
     meetings, tasks = demo / ".echtpy-log" / "meetings", demo / ".echtpy-log" / "tasks.jsonl"
     if meetings.exists():
         shutil.rmtree(meetings)

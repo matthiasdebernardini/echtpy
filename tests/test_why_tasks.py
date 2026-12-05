@@ -11,6 +11,7 @@ After the fixture's C5:
   err_00000000f1 ran at C6 and failed in money.py line 5, which C6 wrote.
 """
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -20,7 +21,7 @@ import pytest
 
 import fixture
 from cc_records import Transcript, edit_result, write_result
-from echtpy import cli, links, why
+from echtpy import ask, cli, links, project, schema, why
 
 S5 = "11111111-0000-4000-8000-000000000005"
 S6 = "11111111-0000-4000-8000-000000000006"
@@ -538,3 +539,17 @@ def test_show_query_prints_the_segment_query_and_its_paste_runs(fx, capsys):
         res = subprocess.run(argv, cwd=cwd and shlex.split(cwd)[1], capture_output=True, text=True)
         assert res.returncode == 0 and "exception" not in res.stdout + res.stderr.lower(), (pastes[0], res.stderr)
         assert f"{SEG}_1" in res.stdout and T1 in res.stdout, pastes[0]
+
+
+def test_describe_is_whole_on_a_store_with_meetings_tasks_and_continues(fx):
+    proj = project.resolve(repo=fx.repo, store=fx.store, log=fx.log, transcripts=fx.transcripts,
+                           recorded_root=fx.recorded_root)
+    with ask.Tools(proj, "graph-first") as t:
+        text, _, truncated = t.describe()
+    assert not truncated and "[truncated" not in text
+    assert "(:Session)-[:CONTINUES {via}]->(:Session)" in text and "(:Task)-[:FROM]->(:Segment)" in text
+    # Every table the tools may see, each with its last column; echtpy's own ask_ tables stay hidden.
+    for table in ask.VISIBLE_TABLES:
+        last = schema.columns(table)[-1]
+        assert re.search(rf"^{table}\(.*\b{last}( [^,]+)?\)$", text, re.M), table
+    assert not re.search(r"^ask_", text, re.M)

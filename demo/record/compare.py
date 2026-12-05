@@ -28,9 +28,10 @@ sessions that started before the crash (later ones hold the fix); `echtpy ingest
 container. git: the repo at the crash commit plus one commit that removes the echtpy notes from
 CLAUDE.md, the error log holding the crash, and nothing else: no transcripts, meetings or tasks, and
 echtpy uninstalled from the container with its source and uv's cache. told (echtpy, told when to
-ask): everything the echtpy arm gets, plus one commit that brings the notes to what `echtpy init`
-writes today, which says when to ask `echtpy why`; the echtpy arm keeps the notes as they were
-recorded. instructed (git, told when to ask): everything the git arm gets, plus one commit that
+ask): everything the echtpy arm gets, plus one commit that adds one line to the recorded notes,
+the line that says when to ask `echtpy why`; the echtpy arm keeps the notes as they were
+recorded. The two together are what `echtpy init` wrote on 2026-12-04, when the comparison ran; the
+arm is pinned to that, so a later `echtpy init` does not change it. instructed (git, told when to ask): everything the git arm gets, plus one commit that
 leaves CLAUDE.md with one note, told's line with `git blame` and `git log` in place of `echtpy why`.
 It is the control: it tells echtpy's memory apart from the instruction alone. Every arm keeps the whole git history up to the crash, so the first commit's CLAUDE.md,
 .gitignore and echtpy_hook.py still name echtpy, and the code and the commit that wrote the currency
@@ -64,6 +65,11 @@ INSTRUCT_SUBJECT = "Add a note on changing checks"
 INSTRUCTION = ("## Notes\n\n- Before you change or remove an error, a check or a limit that is already in the code, "
                "ask why it is there: `git blame` on the line and `git log` on its commit. If the answer goes back "
                "to a task or to something a client said, tell the user that before you change it.\n")
+# The told arm's line, as `echtpy init` wrote it on 2026-12-04, and the bullet it follows in the notes.
+TOLD_LINE = ("- Before you change or remove an error, a check or a limit that is already in the code, ask why it "
+             "is there: `echtpy why <file:line>`, or `echtpy why error` for an error the app logged. If the answer "
+             "goes back to a task or to something a client said, tell the user that before you change it.\n")
+WHY_BULLET = "- `echtpy why <file:line"
 BLOCK = re.compile(r"<!-- echtpy:start -->.*?<!-- echtpy:end -->\n?", re.S)
 # echtpy as the command being run: at the start of a command line or after ; && || | or (,
 # optionally behind environment assignments and `uv run`. Not `grep -r echtpy .`, not echtpy_hook.py.
@@ -193,18 +199,19 @@ def remove_notes(repo: Path) -> None:
 
 
 def update_notes(repo: Path) -> None:
-    """Run `echtpy init` from PATH on the repo and commit the tracked files it changed, so the notes are
-    today's and the tree the agent sees is clean."""
-    command = shutil.which("echtpy")
-    if command is None:
-        fail("echtpy is not on PATH: the told arm's notes are what `echtpy init` writes today")
-    out = subprocess.run([command, "init"], cwd=repo, capture_output=True, text=True)
-    if out.returncode != 0:
-        said = (out.stderr or out.stdout).strip().splitlines()
-        fail(f"echtpy init failed: {said[-1] if said else f'exit {out.returncode}'}")
-    if not git(repo, "diff", "--name-only"):
-        fail("echtpy init changed no tracked file: the recorded notes are today's, so told would be the echtpy arm")
-    git(repo, "add", "-u")
+    """Add the line that says when to ask to the recorded echtpy notes, after the bullet on `echtpy why`,
+    and commit it. Not `echtpy init`: what init writes changes, and the arm must stay the one that ran."""
+    notes = repo / "CLAUDE.md"
+    lines = notes.read_text(encoding="utf-8").splitlines(keepends=True) if notes.exists() else []
+    # By its first words, so notes recorded with a later wording of the line are refused too.
+    if any(line.startswith(TOLD_LINE[:57]) for line in lines):
+        fail("the recorded notes already hold the told arm's line, so told would be the echtpy arm")
+    at = [i for i, line in enumerate(lines) if line.startswith(WHY_BULLET)]
+    if len(at) != 1:
+        fail(f"the recorded CLAUDE.md has {len(at)} bullets on `echtpy why`, not one to put the told arm's line after")
+    lines.insert(at[0] + 1, TOLD_LINE)
+    notes.write_text("".join(lines), encoding="utf-8")
+    git(repo, "add", "CLAUDE.md")
     git(repo, "commit", "-q", "-m", UPDATE_SUBJECT)
 
 

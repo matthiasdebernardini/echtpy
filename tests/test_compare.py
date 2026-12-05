@@ -1,4 +1,5 @@
 """demo/record/compare.py: the trial set back at the crash for each arm, the grade and the report."""
+import hashlib
 import importlib.util
 import json
 import re
@@ -9,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from echtpy import init
 
 DEMO = Path(__file__).resolve().parents[1] / "demo"
 RECORD = DEMO / "record"
@@ -116,19 +116,24 @@ def test_prepare_puts_the_repo_back_at_the_crash_with_the_future_gone(tmp_path, 
 WHEN_TO_ASK = "- Before you change or remove an error, a check or a limit that is already in the code, ask why"
 
 
-def test_told_starts_from_todays_notes_and_echtpy_from_the_recorded_ones(tmp_path):
+def test_told_adds_one_line_to_the_recorded_notes_and_echtpy_keeps_them(tmp_path):
     told, told_config, _, told_facts = prepared(tmp_path, "told")
     echtpy, echtpy_config, _, echtpy_facts = prepared(tmp_path, "echtpy")
     plain, _, _, _ = prepared(tmp_path, "git")
 
     told_notes = (told / "CLAUDE.md").read_text()
     assert WHEN_TO_ASK in told_notes
-    assert compare.BLOCK.search(told_notes).group(0).rstrip("\n") == init.block(python=True)
+    # The line sits where echtpy init put it when the comparison ran: right after the bullet on echtpy why.
+    told_lines = told_notes.splitlines(keepends=True)
+    at = told_lines.index(compare.TOLD_LINE)
+    assert told_lines[at - 1].startswith(compare.WHY_BULLET)
     recorded = (echtpy / "CLAUDE.md").read_text()
     assert WHEN_TO_ASK not in recorded and compare.BLOCK.search(recorded)
-    # Today's notes are the recorded ones plus exactly this one line.
+    # Told's notes are the recorded ones plus exactly this one line, whatever echtpy init writes today.
     added = set(told_notes.splitlines()) - set(recorded.splitlines())
     assert len(added) == 1 and added.pop().startswith(WHEN_TO_ASK)
+    # The line that ran on 2026-12-04, to the letter: another wording is another experiment.
+    assert hashlib.sha256(compare.TOLD_LINE.encode()).hexdigest() == "e71c15ae68d6e4147fe074fecb8e79b13750038911059cbcee5b0fe4bbfed242"
     assert set(recorded.splitlines()) <= set(told_notes.splitlines())
     assert not (plain / "CLAUDE.md").exists() or "echtpy:start" not in (plain / "CLAUDE.md").read_text()
 
@@ -180,12 +185,12 @@ def test_the_instruction_goes_after_what_is_left_in_claude_md(tmp_path):
     assert git(repo, "status", "--porcelain").stdout.strip() == ""
 
 
-def test_told_refuses_without_echtpy_on_path_or_with_nothing_to_update(tmp_path, monkeypatch):
+def test_told_refuses_notes_that_hold_the_line_already_or_have_no_why_bullet(tmp_path):
     repo, _, _, _ = prepared(tmp_path, "told")
-    with pytest.raises(SystemExit, match="changed no tracked file"):
+    with pytest.raises(SystemExit, match="already hold the told arm's line"):
         compare.update_notes(repo)
-    monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    with pytest.raises(SystemExit, match="echtpy is not on PATH"):
+    (repo / "CLAUDE.md").write_text("# Tally\n")
+    with pytest.raises(SystemExit, match="has 0 bullets"):
         compare.update_notes(repo)
 
 

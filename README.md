@@ -2,7 +2,7 @@
 
 A local memory for building apps with Claude Code.
 
-echtpy keeps every Claude Code session, prompt, tool call, commit and app error of a project, whole and linked. One command then walks from an error in the running app back to the line that failed, the commit that wrote the line, the session that made the commit, and the prompt behind it. When the work came from a client call, it goes one step further: to the task and the sentence the client said.
+echtpy keeps every Claude Code session, prompt, tool call, commit, app error and app log record of a project, whole and linked. One command then walks from an error in the running app back to the line that failed, the commit that wrote the line, the session that made the commit, and the prompt behind it. When the work came from a client call, it goes one step further: to the task and the sentence the client said.
 
 ```
 $ echtpy demo
@@ -137,15 +137,17 @@ Three tiers. Each one is rebuilt from the one before it, so deleting the tables 
 
 | Tier | What | Where |
 |---|---|---|
-| Raw | Claude Code's transcript files, the git history, the app's error log | Where they already are. Never copied or changed |
+| Raw | Claude Code's transcript files, the git history, the app's error log and its log records | Where they already are. Never copied or changed |
 | Tables | One Parquet file per table, read with DuckDB | `.echtpy/tables/` in the project |
 | Links | One Relate graph file | `.echtpy/links.rl` |
 
 `echtpy ingest` reads the raw tier and writes the other two. On the demo it takes 0.4 s. On a real private project (361 sessions, 50,408 tool calls, 276 commits) it took 7.6 s, measured before sessions from outside the repo were read; three more projects are measured in [EVALUATION.md](EVALUATION.md#measured-on-three-real-private-projects). It builds new files aside and renames them over the old ones, so a reader never sees a half-written file. The files are renamed one after another: a reader that opens the store in that instant can see tables of the new build beside tables of the old one, and the next read is whole.
 
-**Inside a run the data is tables.** One row per prompt (`agent_runs`), per model message (`agent_traces`), per model request (`api_calls`), per tool call (`tool_calls`) and per file a tool call read or changed (`file_touches`). Git gives `commits` and `commit_files`. The app's error log gives `errors`. Meeting transcripts and the tasks made from them give `meetings`, `segments`, `tasks` and `task_refs`.
+**Inside a run the data is tables.** One row per prompt (`agent_runs`), per model message (`agent_traces`), per model request (`api_calls`), per tool call (`tool_calls`) and per file a tool call read or changed (`file_touches`). Git gives `commits` and `commit_files`. The app's error log gives `errors`, and the records it writes with Python's `logging` give `logs`. Meeting transcripts and the tasks made from them give `meetings`, `segments`, `tasks` and `task_refs`.
 
-**Between runs the data is links**: the graph above holds what connects one session's work to another's. Every node carries the key of its table row. Rows read from transcripts and from the error log carry the file and line of the raw record they came from, and commits carry their hash. So an answer can be traced back to the raw record.
+**Between runs the data is links**: the graph above holds what connects one session's work to another's. Every node carries the key of its table row. Rows read from transcripts and from the app's error and log files carry the file and line of the raw record they came from, and commits carry their hash. So an answer can be traced back to the raw record.
+
+Log records are rows and not nodes. They are what happened inside one run of the app, as tool calls are what happened inside one prompt, and there are many of them. The first build made one node per record: with 100,000 records the links took 7.0 s to build, against 0.08 s with the records left in their table.
 
 ### The rule that ties a commit to a session
 
@@ -163,15 +165,23 @@ In the demo, four of the five commits made by sessions are tied by rule 2: the a
 
 A `Claude-Session:` trailer in a commit message is not a fourth rule. It points at an earlier session in a chain of continued sessions, so it becomes `CONTINUES`.
 
-### The error hook
+### The hook: errors and log records
 
-`echtpy init` copies `echtpy_hook.py` (20 lines of code, standard library only) to the root of your project. Put `import echtpy_hook` at the app's entry point. Every uncaught error is then appended to `.echtpy-log/errors.jsonl` with its type, message, the frames inside the repo, and the git version that was running. The traceback still prints as before.
+`echtpy init` copies `echtpy_hook.py` (51 lines of code, standard library only) to the root of your project. Put `import echtpy_hook` at the app's entry point. Every uncaught error is then appended to `.echtpy-log/errors.jsonl` with its type, message, the frames inside the repo, and the git version that was running. The traceback still prints as before.
 
 The hook is for Python apps, so `echtpy init` copies it only into a repo that has Python in it (a `.py` file or a `pyproject.toml`) or that is still empty. In any other repo it leaves the hook out and says so; run `echtpy init` again once there is Python code.
 
 If a file in the traceback changed after the app started, the hook logs no version. The code that ran was the older one, the file on disk is newer, and `why` then says the version is not known instead of blaming a commit that did not run.
 
 At ingest, echtpy runs `git blame` on the failing line **at the version that ran**, not at today's version. That is the `BLAMES` link. If the line has been rewritten since, `why` still explains the code that actually failed.
+
+**Log records.** The same hook keeps what the app logs. Every record that one of the app's `logging` handlers emits is appended to `.echtpy-log/logs.jsonl` with its level, logger and message, the file and line that logged it, and the git version that was running. A record is taken where a handler emits it, after the app's own levels and filters. So a record the app drops is not kept, and a message that a filter redacts is kept as redacted. What the app prints does not change, with one exception: where a handler's own `emit` raises, the traceback shows one more frame, the hook's. `print` output is not kept.
+
+Each error and each record carries the id of that start of the app (its launch), the process id and a counter. That is how `why error` lists what the app logged before the error, in the order it was logged. `echtpy why log` walks from the newest record, and `echtpy why log_<id>` from any record, to the commit, the session and the prompt behind the line that logged it. `why "text"` lists matching records under its hits, one per line of code that logs, and a record never takes the place of a prompt or a commit there.
+
+Log records are many, so they have a cost. Measured on 2026-12-05 on a Mac: the hook adds about 33 µs (microseconds, millionths of a second) to each record kept, and the first record of a process also waits for two git calls, about 20 ms in a small repository. In `echtpy ingest` the step that loads the records took 0.6 s for 100,000 of them and 6.5 s for 1,000,000 (0.76 s and 7.2 s for the whole ingest), with a peak of 648 MB of memory. The log file is never trimmed: delete `.echtpy-log/logs.jsonl` when it has grown too large.
+
+A log holds whatever the app logs, and apps log secrets and personal data. The file stays on your machine, git-ignored by `echtpy init` like the rest of the log folder.
 
 ### What `why` promises
 
@@ -239,8 +249,8 @@ The tables are Parquet files and not one DuckDB file for the same kind of reason
 | Command | What it does |
 |---|---|
 | `echtpy ingest` | Rebuilds tables and links for the current project. Safe to re-run |
-| `echtpy why <file:line \| commit \| error \| err_id \| task_id \| "text">` | Prints the walk, with ids. No model. `--json`, `--sql`, `--show-query`, and `--history` for a line |
-| `echtpy init` | Adds a short block to the project's `CLAUDE.md` so the agent knows where the memory is and when to ask it, git-ignores the store, and copies the error hook into a Python or empty repo |
+| `echtpy why <file:line \| commit \| error \| err_id \| log \| log_id \| task_id \| "text">` | Prints the walk, with ids. No model. `--json`, `--sql`, `--show-query`, and `--history` for a line |
+| `echtpy init` | Adds a short block to the project's `CLAUDE.md` so the agent knows where the memory is and when to ask it, git-ignores the store, and copies the hook for errors and log records into a Python or empty repo |
 | `echtpy meetings [add FILE \| show ID]` | Lists the meeting transcripts, adds one, or prints one turn by turn with its segment ids. `--json` |
 | `echtpy tasks [add --from SEGMENT "title"]` | Lists tasks with their sentence, the prompts that name them and the commits made for them, or makes one from a sentence. `--json` |
 | `echtpy ask "<question>"` | A small model loop with read-only tools over the store. Needs `ANTHROPIC_API_KEY` |
@@ -301,7 +311,7 @@ Real Claude Code history cannot be published. Besides secrets that pass through 
 
 The gate reads text files, every cell of every Parquet file, every property in a Relate file, every object in a git bundle, and the raw bytes of anything else. It was shown to fail on a planted key before it was trusted. Its rules and that test are in [EVALUATION.md](EVALUATION.md#the-privacy-gate-rule-by-rule).
 
-On the committed demo the gate reads 243 files: 11,701 lines of text, 9,844 Parquet cells, 270 graph values and 42 git objects. The 160 files of the comparison's trials are among them. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`.
+On the committed demo the gate reads 244 files: 11,716 lines of text, 9,844 Parquet cells, 270 graph values and 42 git objects. The 160 files of the comparison's trials are among them. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`.
 
 ## Limits
 
@@ -314,7 +324,8 @@ The ones to know before trusting an answer. The full list is in [EVALUATION.md](
 - **A session kept from outside the repo is kept whole**, with its prompts and tool calls about other projects, one more reason never to share or commit a store.
 - **Git keeps whole seconds.** A commit's time has no fraction, so a commit is taken to cover its whole second: an edit or a prompt in that second counts as before the commit, also when it really came just after it.
 - **A task is tied to work only by its id**, in the commit message or in a prompt of the session sent before the commit. Nothing reads the meeting to find tasks.
-- **Python apps only** for the error hook. `why` for lines, commits and text works for any language.
+- **Python apps only** for the hook, so for errors and log records. `why` for lines, commits and text works for any language.
+- **A log record is what a handler emitted.** A custom handler that overrides `handle` without calling the base class is not seen, and neither is a redaction done in a formatter. A `QueueHandler` or a `MemoryHandler` only passes a record on, and it is kept when the handler behind it emits it: records still in the queue or the buffer at a crash are lost. Through a `QueueHandler` a record also loses its exception, takes its place in the order when the listener emits it (which can be after an error that came later), carries the listener's process when the queue crosses processes, and is kept twice when the same logger also has a direct handler.
 - **Claude Code only.** The transcript format is Claude Code's, and it is not a documented, stable format. Tested with Claude Code 2.1.334 and 2.1.336.
 - **The gate is a net, not a proof.** It does not find a secret that is split across lines, encoded or compressed inside a file it reads as text.
 - **One demo, one small app.** The evaluation's numbers come from 4 sessions and 6 commits. They show how the tools behave, not how they scale.
@@ -328,7 +339,7 @@ Before echtpy I built a private system called echt, started on 2026-08-24. It is
 | | echt (private, from 2026-08-24) | echtpy (this repository, from 2026-12-02) |
 |---|---|---|
 | Language | Rust | Python |
-| How history comes in | Claude Code hooks send events to a server as they happen | Reads Claude Code's transcript files, git and an error log after the fact. No hooks into Claude Code, no server |
+| How history comes in | Claude Code hooks send events to a server as they happen | Reads Claude Code's transcript files, git and the app's error and log files after the fact. No hooks into Claude Code, no server |
 | Raw record | Object storage is the source of truth | The files stay where they already are |
 | Derived store | An embedded SurrealDB index | Parquet tables read with DuckDB, and a Relate graph |
 | Commit to session | A `Claude-Session:` commit trailer, and the git version before and after each tool call | Worked out from transcript timing with the three rules above |
@@ -360,6 +371,6 @@ uv sync
 uv run pytest -q      # no key needed
 ```
 
-On 2026-12-03 the repository was cloned into two clean Linux containers, Debian on arm64 and the Codespaces base image on amd64, and run with no model key. In the Codespaces image the setup script, every command under "Try it" and the whole test suite ran, and all were correct. Those runs have not been repeated with the 89 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
+On 2026-12-03 the repository was cloned into two clean Linux containers, Debian on arm64 and the Codespaces base image on amd64, and run with no model key. In the Codespaces image the setup script, every command under "Try it" and the whole test suite ran, and all were correct. Those runs have not been repeated with the 178 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
 
 Python 3.13, `relate-db` 1.5.0 (the Relate command line is pinned to the same version: an older one cannot read a newer store), DuckDB 2.x. `PLAN.md` is the design and what was measured before building.

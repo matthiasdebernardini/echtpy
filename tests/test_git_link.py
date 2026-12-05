@@ -393,6 +393,8 @@ def frame(**change):
     frame(file=3), frame(line=10**20), frame(line="2"), frame(line=True), frame(function=4),
     {**GOOD, "frames": {"file": "calc.py"}}, {**GOOD, "frames": "calc.py"}, {**GOOD, "frames": ["calc.py"]},
     {**GOOD, "ts": "0001-01-01T00:00:00+05:00"},
+    {**GOOD, "launch": 5}, {**GOOD, "pid": 2**31}, {**GOOD, "pid": True}, {**GOOD, "seq": True},
+    {**GOOD, "seq": "1"},
 ], ids=lambda b: json.dumps(b)[:60])
 def test_a_badly_typed_log_line_is_skipped_not_fatal(env, capsys, bad):
     repo, proj, con = env
