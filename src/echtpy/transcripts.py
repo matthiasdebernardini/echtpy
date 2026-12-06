@@ -266,15 +266,18 @@ class RepoIndex:
         return any(h.startswith(short) for h in self._commits.get(short[:7], ()))
 
     def worktrees(self) -> set[str]:
+        """The linked worktrees git lists. The first entry is always the main worktree, at the
+        live repo path, which differs from recorded_root when the history was recorded elsewhere."""
         if self._worktrees is None:
-            self._worktrees = {os.path.normpath(line[len("worktree "):])
-                               for line in _git(self.repo, "worktree", "list", "--porcelain")
-                               if line.startswith("worktree ")}
+            listed = [line[len("worktree "):] for line in _git(self.repo, "worktree", "list", "--porcelain")
+                      if line.startswith("worktree ")]
+            self._worktrees = {os.path.normpath(w) for w in listed[1:]}
         return self._worktrees
 
 
 class PathMap:
-    """Maps recorded paths to repo-relative ones through recorded_root and its sibling worktrees."""
+    """Maps recorded paths to repo-relative ones through recorded_root, the worktrees git lists
+    and the siblings a session's own commit proved checkouts."""
 
     def __init__(self, recorded_root: Path, index: RepoIndex):
         self.root = os.path.normpath(str(recorded_root))
@@ -312,14 +315,16 @@ class PathMap:
         return None
 
     def checkout(self, p: str, proven: set[str]) -> str | None:
-        """The sibling directory p lies in when there is evidence it is a checkout of this
-        repo: git lists it, or a directory inside it, as a worktree, or it is in proven, the
-        siblings where the session's own git commit printed a commit of this repo."""
+        """The checkout of this repo p lies in, or None: a worktree git lists, at any path,
+        matched by its own path (the innermost, if one holds another); failing that, the
+        sibling directory named like the repo, if it is in proven, the siblings where the
+        session's own git commit printed a commit of this repo. A folder that only holds a
+        worktree is not a checkout."""
+        listed = [w for w in self.index.worktrees() if p == w or p.startswith(w + "/")]
+        if listed:
+            return max(listed, key=len)
         sib = self.sibling(p)
-        if sib is not None and (sib in proven or any(w == sib or w.startswith(sib + "/")
-                                                     for w in self.index.worktrees())):
-            return sib
-        return None
+        return sib if sib in proven else None
 
     def rel_path(self, path: str | None, cwd: str | None, proven: set[str]) -> str | None:
         if not path:
@@ -327,10 +332,13 @@ class PathMap:
         p = self.normalise(path, cwd)
         if p.startswith(self.root + "/"):
             return p[len(self.root) + 1:]
-        sib = self.checkout(p, proven)
-        if sib is None or p == sib:
+        root = self.checkout(p, proven)
+        if root is None or p == root:
             return None
-        rest = p[len(sib) + 1:]
+        rest = p[len(root) + 1:]
+        if root in self.index.worktrees():  # a whole checkout, as the repo root is
+            return rest
+        # A proven sibling may be a folder that held the worktree, one level up.
         known = self.index.paths()
         if rest in known:
             return rest
@@ -374,14 +382,15 @@ def _shell_words(command: str) -> shlex.shlex:
     return lex
 
 
-def _contains(path: Path, needle: bytes) -> bool:
-    """Whether the file's bytes hold needle, read in chunks that overlap by len(needle) - 1."""
-    keep = len(needle) - 1
+def _contains(path: Path, needles: tuple[bytes, ...]) -> bool:
+    """Whether the file's bytes hold any of needles, read in chunks that overlap by the
+    longest needle's length - 1."""
+    keep = max(map(len, needles)) - 1
     tail = b""
     with open(path, "rb") as fh:
         while chunk := fh.read(1 << 20):
             buf = tail + chunk
-            if needle in buf:
+            if any(n in buf for n in needles):
                 return True
             tail = buf[len(buf) - keep:]
     return False
@@ -416,13 +425,14 @@ def _names_path(path: Path, full: bytes) -> bool:
             tail = buf[len(buf) - keep:]
 
 
-def _place(path: Path, paths: PathMap, needle: bytes, full: bytes) -> tuple[str, str | None, bool] | None:
+def _place(path: Path, paths: PathMap, needles: tuple[bytes, ...],
+           full: bytes) -> tuple[str, str | None, bool] | None:
     """Where a session file worked, as (start time, origin, entered), or None.
 
-    origin is None when the first cwd is inside recorded_root, else where the session
-    started (the sibling directory, or the first cwd itself). entered says whether some
-    record's cwd lay inside recorded_root or in a sibling git lists as a worktree of it:
-    a sibling named like the repo may be a separate project, so a cwd there is not entering.
+    origin is None when the first cwd is inside recorded_root, else that first cwd.
+    entered says whether some record's cwd lay inside recorded_root or in a worktree git
+    lists, wherever it is: a sibling named like the repo may be a separate project, and a
+    folder that holds a worktree may hold other projects too, so a cwd there is not entering.
     (A sibling proven a checkout by the session's own commit needs no entering: that
     commit is evidence on its own.) A session that never entered is still a candidate when
     its cwd was in a sibling, when it started above the repo, in a directory the repo lies
@@ -433,14 +443,14 @@ def _place(path: Path, paths: PathMap, needle: bytes, full: bytes) -> tuple[str,
 
     load() keeps a session that started outside recorded_root only when belongs() finds
     evidence: passing through the repo, working beside it or naming it is not working on it.
-    needle is bytes that every line this needs holds, so other lines need no parse.
+    Every line this needs holds one of needles, so other lines need no parse.
     """
     start, origin, above, beside = None, None, False, False
-    if not _contains(path, needle):  # most files are other projects': skip them unparsed
+    if not _contains(path, needles):  # most files are other projects': skip them unparsed
         return None
     with open(path, "rb") as fh:
         for line in fh:
-            if start is not None and needle not in line:
+            if start is not None and not any(n in line for n in needles):
                 continue
             try:
                 r = json.loads(line)
@@ -454,7 +464,7 @@ def _place(path: Path, paths: PathMap, needle: bytes, full: bytes) -> tuple[str,
                 start = r.get("timestamp") or ""
                 if paths.inside(cwd):
                     return start, None, True
-                origin = paths.sibling(cwd) or cwd
+                origin = cwd
                 above = paths.above(cwd)
             if paths.inside(cwd) or paths.checkout(cwd, set()) is not None:
                 return start, origin, True
@@ -465,25 +475,30 @@ def _place(path: Path, paths: PathMap, needle: bytes, full: bytes) -> tuple[str,
 
 
 def candidates(project: Project, paths: PathMap) -> list[tuple[Path, str | None, bool]]:
-    """Session files with a working directory in the repo or a sibling of it, or that
-    started in a directory the repo lies inside, or that hold the repo's absolute path,
-    oldest first.
+    """Session files with a working directory in the repo, a sibling of it or a worktree git
+    lists, or that started in a directory the repo lies inside, or that hold the repo's
+    absolute path, oldest first.
 
     The second item is None for a session that started inside recorded_root, else the
-    directory it started in, a sibling or not. The third says whether its cwd entered
-    the repo or a sibling git lists as a worktree of it (see _place).
+    directory it started in. The third says whether its cwd entered the repo or a worktree
+    git lists, wherever that worktree is (see _place).
     """
-    # A cwd inside recorded_root or a sibling of it starts with this, as JSON writes it, and
-    # so does an absolute path into the repo written from anywhere.
-    full = json.dumps(f"{paths.parent}/{paths.name}", ensure_ascii=False)[1:-1].encode()
+    def enc(s: str) -> bytes:  # as JSON writes it in a record
+        return json.dumps(s, ensure_ascii=False)[1:-1].encode()
+
+    # A cwd inside recorded_root or a sibling of it starts with this, and so does an absolute
+    # path into the repo written from anywhere.
+    full = enc(f"{paths.parent}/{paths.name}")
     # A session that started above the repo can name it relative to where it ran
     # ("cd app", "app/x.py"), so in the folders of those directories, and only there,
     # the needle is the repo's own name.
-    name = json.dumps(paths.name, ensure_ascii=False)[1:-1].encode()
+    name = enc(paths.name)
     above = {folder_name(a) for a in paths.ancestors()}
+    # A listed worktree not named like the repo holds neither: its own path is a needle too.
+    extra = tuple(e for e in (enc(w) for w in sorted(paths.index.worktrees())) if not e.startswith(full))
     found = []
     for f in project.transcripts.glob("*/*.jsonl"):
-        place = _place(f, paths, name if f.parent.name in above else full, full)
+        place = _place(f, paths, ((name if f.parent.name in above else full),) + extra, full)
         if place is not None:
             found.append((place[0], str(f), f, place[1], place[2]))
     # Oldest first, so a resumed session's copies of earlier records are the ones skipped.
@@ -813,7 +828,7 @@ class Session:
         change to the repo is evidence, a successful edit-tool write to one of its files or a commit
         of it printed by its own git commit. Reading a file of the repo, or naming it, is not."""
         index = self.paths.index
-        if origin in index.worktrees() or self.paths.checkout(origin, self.proven) is not None:
+        if self.paths.checkout(origin, self.proven) is not None:
             return True
         if any(t["success"] is True and t["rel_path"] is not None and (entered or t["kind"] != "read")
                for t in rows["file_touches"]):

@@ -489,6 +489,6 @@ def test_contains_finds_a_needle_across_chunks(tmp_path):
     for at in (0, (1 << 20) - 5, (1 << 20) - len(needle), 1 << 20, 3 << 20):
         f = tmp_path / f"{at}.jsonl"
         f.write_bytes(b"x" * at + needle + b"y" * 10)
-        assert transcripts._contains(f, needle)
+        assert transcripts._contains(f, (needle,))
     f.write_bytes(b"x" * (2 << 20))
-    assert not transcripts._contains(f, needle)
+    assert not transcripts._contains(f, (needle,))

@@ -417,6 +417,78 @@ def test_a_read_from_a_sibling_that_is_not_a_checkout_does_not_keep_the_session(
     assert query(readers, f"SELECT rel_path, kind FROM file_touches WHERE session_id = '{R3}'") == [("lib.py", "read")]
 
 
+N1 = "77777777-0000-4000-8000-000000000001"  # in the worktree app-worktrees/feature: prompt only
+N2 = "77777777-0000-4000-8000-000000000002"  # in app-worktrees/other, a plain folder: edits its own lib.py
+N3 = "77777777-0000-4000-8000-000000000003"  # in feature: edits sub/lib.py, a file the repo does not have
+N4 = "77777777-0000-4000-8000-000000000004"  # in app-worktrees itself, the folder around the worktree: prompt only
+N5 = "77777777-0000-4000-8000-000000000005"  # in the worktree elsewhere, not named like the repo: edits lib.py
+
+
+@pytest.fixture
+def nested(tmp_path, monkeypatch, capsys):
+    """Worktrees of base/app at base/app-worktrees/feature and base/elsewhere, beside a plain
+    folder base/app-worktrees/other that is no checkout."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
+    base = tmp_path / "base"
+    app = base / "app"
+    app.mkdir(parents=True)
+    fixture._git(app, "init", "-q", "-b", "main")
+    top = os.path.realpath(base)
+    holder, feature, other, elsewhere = (f"{top}/app-worktrees", f"{top}/app-worktrees/feature",
+                                         f"{top}/app-worktrees/other", f"{top}/elsewhere")
+    fixture._commit(app, {"lib.py": "X = 1\n", "sub/mod.py": "Y = 1\n"}, "start", datetime(2026, 12, 6, 13, 0, 0))
+    fixture._git(app, "worktree", "add", "-q", "-b", "feature", feature)
+    fixture._git(app, "worktree", "add", "-q", "-b", "elsewhere", elsewhere)
+    os.makedirs(other)
+    cc = tmp_path / "claude" / "projects"
+
+    n1 = Transcript(N1, cwd=feature, start=datetime(2026, 12, 6, 14, 0, 0))
+    n1.prompt("look around the feature branch")
+    n1.write(cc)
+
+    n2 = Transcript(N2, cwd=other, start=datetime(2026, 12, 6, 15, 0, 0))
+    n2.prompt("bump X in this unrelated project")
+    n2.tool("Edit", {"file_path": f"{other}/lib.py", "old_string": "X = 1", "new_string": "X = 2"}, "ok",
+            tool_use_result=edit_result(f"{other}/lib.py"))
+    n2.write(cc)
+
+    n3 = Transcript(N3, cwd=feature, start=datetime(2026, 12, 6, 16, 0, 0))
+    n3.prompt("add sub/lib.py on the feature branch")
+    n3.tool("Edit", {"file_path": f"{feature}/sub/lib.py", "old_string": "a", "new_string": "b"}, "ok",
+            tool_use_result=edit_result(f"{feature}/sub/lib.py"))
+    n3.write(cc)
+
+    n4 = Transcript(N4, cwd=holder, start=datetime(2026, 12, 6, 17, 0, 0))
+    n4.prompt("which branches are checked out here?")
+    n4.write(cc)
+
+    n5 = Transcript(N5, cwd=elsewhere, start=datetime(2026, 12, 6, 18, 0, 0))
+    n5.prompt("bump X in this worktree")
+    n5.tool("Edit", {"file_path": f"{elsewhere}/lib.py", "old_string": "X = 1", "new_string": "X = 2"}, "ok",
+            tool_use_result=edit_result(f"{elsewhere}/lib.py"))
+    n5.write(cc)
+
+    args = ["--repo", str(app), "--store", str(tmp_path / "store"), "--log", str(tmp_path / "log"),
+            "--transcripts", str(cc)]
+    cli.main([*args, "ingest", "--json"])
+    capsys.readouterr()
+    return {"args": args, "app": app, "cc": cc, "other": other}
+
+
+def test_a_worktree_counts_by_its_own_path_not_the_folder_around_it(nested):
+    proj = project.resolve(repo=nested["app"], transcripts=nested["cc"])
+    paths = transcripts.PathMap(proj.recorded_root, transcripts.RepoIndex(proj.repo))
+    found = {f.stem: entered for f, _, entered in transcripts.candidates(proj, paths)}
+    # The folder around a worktree, and a plain folder in it, are not the repo; a worktree is,
+    # wherever git keeps it.
+    assert found == {N1: True, N2: False, N3: True, N4: False, N5: True}
+    assert query(nested, "SELECT session_id FROM sessions ORDER BY 1") == [(N1,), (N3,), (N5,)]
+    # A worktree maps like the repo root: a file it adds keeps its whole path.
+    assert query(nested, f"SELECT rel_path, kind FROM file_touches WHERE session_id = '{N3}'") == [("sub/lib.py", "edit")]
+    assert query(nested, f"SELECT rel_path, kind FROM file_touches WHERE session_id = '{N5}'") == [("lib.py", "edit")]
+    assert query(nested, f"SELECT count(*) FROM file_touches WHERE starts_with(file_path, '{nested['other']}/')") == [(0,)]
+
+
 F1 = "66666666-0000-4000-8000-000000000001"  # above the repo: its only touch of it is a denied edit
 F2 = "66666666-0000-4000-8000-000000000002"  # inside the repo: one failed edit
 
