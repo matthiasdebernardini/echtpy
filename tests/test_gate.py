@@ -352,7 +352,7 @@ def test_credential_format_bearer(tmp_path):
     assert [x.shown for x in report.findings] == ["bearer, 40 characters"]
 
 
-@pytest.mark.parametrize("password", ["s3cr3t", "hunter2hunter2"])
+@pytest.mark.parametrize("password", ["Z", "q7", "s3cr3t", "hunter2hunter2", "p@ss", "longpass@word"])
 def test_a_finding_never_shows_a_character_of_a_password(tmp_path, password):
     # Any prefix of a short password is the whole password.
     f = tmp_path / "notes.txt"
@@ -441,6 +441,38 @@ def test_key_in_bundle_object_no_ref_reaches(demo, tmp_path):
     report = scan(demo)
     assert_found(report, "secret", demo / "app.bundle", key)
     assert any(f.where.startswith("blob ") and "no ref reaches it" in f.where for f in report.findings)
+
+
+def test_home_path_in_bundle_tree_path(demo, tmp_path):
+    # The same content under A/, Users/ and z/ makes alice one shared subtree object, with a decoy
+    # sorting on each side of Users: a walk that visits each tree once, by sha, misses /Users/alice.
+    def change(work):
+        for top in ["A", "Users", "z"]:
+            (work / top / "alice").mkdir(parents=True)
+            (work / top / "alice" / "f").write_text("hi\n")
+        git(work, "add", ".")
+        git(work, "commit", "-qm", "add notes")
+
+    rebundle(demo, tmp_path, change)
+    report = scan(demo)
+    assert_found(report, "home-path", demo / "app.bundle")
+    assert any(f.shown == "/Users/alice" and f.where.startswith("tree ") for f in report.findings)
+
+
+def test_home_path_in_bundle_tree_no_ref_reaches(demo, tmp_path):
+    def change(work):
+        git(work, "checkout", "-q", "-b", "side")
+        (work / "Users" / "alice").mkdir(parents=True)
+        (work / "Users" / "alice" / "note.txt").write_text("hi\n")
+        git(work, "add", ".")
+        git(work, "commit", "-qm", "add note")
+        git(work, "checkout", "-q", "-")
+
+    rebundle(demo, tmp_path, change)
+    drop_ref(demo / "app.bundle", "refs/heads/side")
+    report = scan(demo)
+    assert_found(report, "home-path", demo / "app.bundle")
+    assert any(f.shown == "/Users/alice" and f.where.startswith("tree ") for f in report.findings)
 
 
 @pytest.mark.parametrize("queries", [

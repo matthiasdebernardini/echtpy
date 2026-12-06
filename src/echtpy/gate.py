@@ -3,16 +3,17 @@
 Every file under the given paths is read in full and nothing is skipped silently: text line by
 line, Parquet cell by cell (nested lists and structs walked), a Relate file property by property,
 a git bundle object by object (every object in its pack, whether or not a ref reaches it: every
-blob, every path name, commit and tag messages, authors and committers, ref names). The raw bytes
-of every Parquet, Relate and bundle file are searched as well, for the credential formats, the
-exact secrets and the private words, because bytes no reader returns (a deleted graph record, bytes
-slipped in before a Parquet footer) are still published. A file the gate cannot read is itself a
-finding, "unscannable", because the gate cannot vouch for it; data holding a NUL byte counts as
-binary, so UTF-16 text is unscannable rather than misread, and a .bundle file that does not start
-with a git bundle header is unscannable, since git would follow it elsewhere. Text is checked as
-written and again after each pass of JSON string unescaping, until a pass changes nothing, since
-transcript lines hold JSON inside JSON strings. Every name is checked as part of its whole path
-below the scan root, since demo/Users/alice is a home path although no one name is.
+blob, every path name, checked as part of its whole path from the repo root, commit and tag
+messages, authors and committers, ref names). The raw bytes of every Parquet, Relate and bundle
+file are searched as well, for the credential formats, the exact secrets and the private words,
+because bytes no reader returns (a deleted graph record, bytes slipped in before a Parquet footer)
+are still published. A file the gate cannot read is itself a finding, "unscannable", because the
+gate cannot vouch for it; data holding a NUL byte counts as binary, so UTF-16 text is unscannable
+rather than misread, and a .bundle file that does not start with a git bundle header is
+unscannable, since git would follow it elsewhere. Text is checked as written and again after each
+pass of JSON string unescaping, until a pass changes nothing, since transcript lines hold JSON
+inside JSON strings. Every name is checked as part of its whole path below the scan root, since
+demo/Users/alice is a home path although no one name is.
 
 A finding never carries what it found in full: a secret is shown as its first 6 characters and its
 length, an exact secret only as the name of its variable, a private word only as its length. An
@@ -33,7 +34,8 @@ return. Compressed bytes are not unpacked, so the raw-bytes pass finds only what
 A credential format is matched only where a word starts, so one glued to a letter or digit before
 it is not found by its shape. The credential formats are the well-known ones listed in
 SECRET_PATTERNS; a key with no known shape is found only when it is given as an exact secret
-through its environment variable.
+through its environment variable. A URL password with an unescaped '/' in it is cut at the slash,
+so its tail can show as an email.
 """
 import bisect
 import errno
@@ -64,8 +66,9 @@ SECRET_PATTERNS = [
     ("stripe", START + r"(?:sk|rk)_live_[0-9A-Za-z]{16,}"),
     ("private-key", "-{5}BEGIN[A-Z ]* PRIVATE" + r" KEY-{5}"),
     ("jwt", START + r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
-    # scheme://user:password@host. Without this rule the email rule would show the password.
-    ("url-password", r"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@]*:([^@\s/]{3,})@"),
+    # scheme://user:password@host, the password running to the last '@' of the authority. Without
+    # this rule the email rule would show the password.
+    ("url-password", r"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@]*:([^\s/]+)@"),
     # As a header line, a JSON member or a Python dict item: "authorization": "bearer ...".
     # A token has a digit in it: "Bearer YOUR_TOKEN_HERE" in documentation is not one.
     ("bearer", r"(?i:authorization)[\"']?\s*[:=,]\s*[\"']?(?i:bearer)\s+"
@@ -409,6 +412,7 @@ class Scanner:
             # Every object in the pack, not only those a ref reaches: a bundle whose header leaves
             # out a ref still publishes that ref's objects.
             out = git("cat-file", "--batch", "--batch-all-objects")
+            trees: dict[str, list[tuple[str, str]]] = {}
             pos = 0
             while pos < len(out):
                 nl = out.index(b"\n", pos)
@@ -416,16 +420,38 @@ class Scanner:
                 body = out[nl + 1:nl + 1 + int(size)]
                 pos = nl + 1 + int(size) + 1
                 self.report.scanned["git_objects"] += 1
-                self.git_object(path, sha, kind, body, seen_at.get(sha, "(no ref reaches it)"), hash_len)
+                self.git_object(path, sha, kind, body, seen_at.get(sha, "(no ref reaches it)"), hash_len,
+                                trees)
+            # Each name is checked as part of its whole path, walked down from every tree no other
+            # tree lists: commit trees, reachable or not, and any tree whose parent is not in the
+            # pack. Git shares one subtree object between directories with the same content, so a
+            # tree is visited once per path, not once per sha, or /Users/alice would hide behind
+            # /x/alice.
+            children = {c for entries in trees.values() for _, c in entries}
+            stack = [(t, "") for t in trees if t not in children]
+            done: set[tuple[str, str]] = set()
+            while stack:
+                t, pre = stack.pop()
+                if (t, pre) in done:
+                    continue
+                done.add((t, pre))
+                for name, child in trees[t]:
+                    self.text(pre + "/" + name, path, f"tree {t[:12]} entry")
+                    if child in trees:
+                        stack.append((child, pre + "/" + name))
 
-    def git_object(self, path: Path, sha: str, kind: str, body: bytes, name: str, hash_len: int) -> None:
+    def git_object(self, path: Path, sha: str, kind: str, body: bytes, name: str, hash_len: int,
+                   trees: dict[str, list[tuple[str, str]]]) -> None:
         if kind == "tree":
+            # Kept, not checked here: bundle() checks each name as part of its whole path.
+            entries = []
             i = 0
             while i < len(body):
                 nul = body.index(b"\0", i)
                 entry = body[body.index(b" ", i) + 1:nul]
-                self.text(entry.decode("utf-8", "replace"), path, f"tree {sha[:12]} entry")
+                entries.append((entry.decode("utf-8", "replace"), body[nul + 1:nul + 1 + hash_len].hex()))
                 i = nul + 1 + hash_len
+            trees[sha] = entries
         elif kind == "blob":
             where = f"blob {sha[:12]} at {name} "
             text = decode(body)
