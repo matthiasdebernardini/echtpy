@@ -297,9 +297,46 @@ def test_tasks_list_commits_made_after_a_prompt_that_cites_them(fx, capsys):
                 {(c["hash"], c["via"]) for c in t["commits"]}
 
 
-def test_listings_need_the_store(fx, capsys):
-    for args in (["meetings"], ["meetings", "show", "x"], ["tasks"]):
+def test_tasks_needs_the_store(fx, capsys):
+    for args in (["tasks"],):
         assert "run echtpy ingest first" in user_error(fx, capsys, *args)
+
+
+def test_add_then_show_needs_no_ingest(fx, capsys):
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    assert ok(fx, capsys, "meetings", "show", "mtg-2026") == (
+        f"Meeting {MEETING_ID}  2026-12-01 21:00  Kickoff with the shop owner\n"
+        f"{PREFIX}_1  [00:01] Ana: The export button is broken on Safari.\n"
+        f"{PREFIX}_2  [01:05] Ben: I will look at it.\n"
+        f"{PREFIX}_3  [01:07] Speaker 2: Thanks.\n"
+        f"{PREFIX}_4  [01:10] Ana: Also the totals round wrong.\n")
+    listed = ok(fx, capsys, "meetings", "--json")
+    shown = ok(fx, capsys, "meetings", "show", MEETING_ID, "--json")
+    assert ok(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_1", "x").startswith("task_")
+    # The kept file and the store it is ingested into give the same answer.
+    ok(fx, capsys, "ingest")
+    assert ok(fx, capsys, "meetings", "--json") == listed
+    assert ok(fx, capsys, "meetings", "show", MEETING_ID, "--json") == shown
+    # A meeting added after an ingest is not hidden by the older store.
+    later = {**MEETING, "id": "rev-2026-12-08", "datetime": "2026-12-08T15:00:00-06:00"}
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx, later, "later.json")))
+    assert ok(fx, capsys, "meetings", "show", "rev-2026-12-08").startswith("Meeting rev-2026-12-08  ")
+    assert len(json.loads(ok(fx, capsys, "meetings", "--json"))["meetings"]) == 2
+
+
+def test_a_turn_without_a_speaker_is_kept(fx, capsys):
+    segments = [dict(s) for s in MEETING["segments"]]
+    segments[0]["speaker"] = None
+    del segments[1]["speaker"]
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx, {**MEETING, "segments": segments})))
+    kept = json.loads((fx.log / "meetings" / f"{MEETING_ID}.json").read_text())
+    assert [(t["idx"], t["speaker"], t["text"]) for t in kept["turns"]] == [
+        (1, "Unknown speaker", "The export button"), (2, "Unknown speaker", "is broken on Safari."),
+        (3, "Ben", "I will look at it."), (4, "Speaker 2", "Thanks."), (5, "Ana", "Also the totals round wrong.")]
+    ok(fx, capsys, "ingest")
+    show = ok(fx, capsys, "meetings", "show", MEETING_ID).splitlines()
+    assert show[1:3] == [f"{PREFIX}_1  [00:01] Unknown speaker: The export button",
+                         f"{PREFIX}_2  [00:02] Unknown speaker: is broken on Safari."]
 
 
 def test_an_empty_project_says_so(fx, capsys):

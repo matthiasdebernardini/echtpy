@@ -62,7 +62,7 @@ def parser() -> argparse.ArgumentParser:
                    help="an environment variable whose value must not appear (default: ANTHROPIC_API_KEY)")
     g.add_argument("--words", type=Path, metavar="FILE", help="a file of private words, one per line, that must not appear")
     # A nested command's --json is SUPPRESSed unless given, so it never resets the outer one.
-    m = sub.add_parser("meetings", help="list the meeting transcripts in the store, or add or show one")
+    m = sub.add_parser("meetings", help="list the meeting transcripts of this project, or add or show one")
     m.add_argument("--json", action="store_true", help="print the list as one JSON object")
     m_sub = m.add_subparsers(dest="meetings_command", metavar="<add|show>")
     m_add = m_sub.add_parser("add", help="keep a Superwhisper transcript (its --transcript --json output)")
@@ -196,7 +196,6 @@ def run(args: argparse.Namespace) -> None:
         print(f"added meeting {meeting['id']} ({meeting['title'] or 'no title'}) with "
               f"{len(meeting['turns'])} turns to {path}")
     elif args.command == "meetings":
-        need_store(proj)
         if args.meetings_command == "show":
             got = meetings.show(proj, args.meeting)
             print(json.dumps(got, ensure_ascii=False) if args.json else meetings.render_show(got))

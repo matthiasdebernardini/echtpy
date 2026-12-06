@@ -35,6 +35,8 @@ SELECT t.task_id, 'commit', c.hash FROM tasks t JOIN commits c
 """
 
 
+# Its inputs are Claude Code transcript times, exact to the millisecond, so epoch_ms (which
+# rounds .9995 up) never moves them across a second.
 def by_commit(t: str, commit: str) -> str:
     """The Cypher or SQL condition that the transcript time t is at or before the commit time
     commit, both in epoch ms. Git stamps a commit in whole seconds (gittables reads %cI) and a
@@ -70,7 +72,8 @@ def segment_id(meeting_id: str, idx: int) -> str:
 
 
 def turns(raw: dict) -> list[dict]:
-    """Consecutive segments by the same speaker, joined into turns."""
+    """Consecutive segments by the same speaker, joined into turns. A segment without a speaker
+    becomes its own turn labelled "Unknown speaker": two in a row may be different people."""
     speakers = raw.get("speakers") or []
     if not isinstance(speakers, list) or not all(isinstance(s, dict) for s in speakers):
         raise ValueError("speakers is not a list of objects")
@@ -81,16 +84,17 @@ def turns(raw: dict) -> list[dict]:
     out: list[dict] = []
     last = None
     for s in segments:
-        number, text = _int(s["speaker"]), _str(s["text"])
+        number, text = _int(s.get("speaker")), _str(s["text"])
         start, end = _num(s["start"]), _num(s["end"])
-        if number is None or text is None:
-            raise ValueError("a segment needs its speaker and text")
-        if number == last:
+        if text is None:
+            raise ValueError("a segment needs its text")
+        # last starts as None, so a segment with no speaker must not match it.
+        if number is not None and number == last:
             out[-1]["text"] = f"{out[-1]['text']} {text.strip()}"
             out[-1]["end"] = end
             continue
-        out.append({"idx": len(out) + 1, "speaker": names.get(number) or f"Speaker {number}",
-                    "start": start, "end": end, "text": text.strip()})
+        speaker = "Unknown speaker" if number is None else (names.get(number) or f"Speaker {number}")
+        out.append({"idx": len(out) + 1, "speaker": speaker, "start": start, "end": end, "text": text.strip()})
         last = number
     return out
 
@@ -219,7 +223,7 @@ def add_task(project: Project, seg: str, title: str) -> str:
     return task_id
 
 
-# Reading the store, for the listing commands.
+# Reading the kept files for meetings, and the store for tasks.
 
 def _connect(project: Project, tables: list[str]) -> duckdb.DuckDBPyConnection:
     files = {t: project.tables / f"{t}.parquet" for t in tables}
@@ -247,12 +251,10 @@ def clock(seconds: float) -> str:
 
 
 def listing(project: Project) -> dict:
-    con = _connect(project, ["meetings"])
-    try:
-        rows = _rows(con, "SELECT meeting_id AS id, title, started_at, turns FROM meetings ORDER BY started_at, id")
-    finally:
-        con.close()
-    return {"meetings": [r | {"started_at": _iso(r["started_at"])} for r in rows]}
+    """The kept meeting files, read directly, so a meeting shows right after meetings add."""
+    ms = sorted((m for _, m in stored(project)), key=lambda m: (m["started_at"], m["id"]))
+    return {"meetings": [{"id": m["id"], "title": m["title"], "started_at": m["started_at"].isoformat(),
+                          "turns": len(m["turns"])} for m in ms]}
 
 
 def render_listing(got: dict) -> str:
@@ -263,22 +265,20 @@ def render_listing(got: dict) -> str:
 
 
 def show(project: Project, ref: str) -> dict:
-    con = _connect(project, ["meetings", "segments"])
-    try:
-        found = _rows(con, "SELECT meeting_id AS id, title, started_at FROM meetings "
-                           "WHERE meeting_id = ? OR starts_with(meeting_id, ?) ORDER BY meeting_id", [ref, ref])
-        exact = [m for m in found if m["id"] == ref]
-        found = exact or found
-        if not found:
-            raise SystemExit(f"echtpy: no meeting {ref}; see echtpy meetings")
-        if len(found) > 1:
-            raise SystemExit(f"echtpy: {ref} names {len(found)} meetings: {', '.join(m['id'] for m in found)}")
-        m = found[0]
-        turns_ = _rows(con, "SELECT segment_id, idx, speaker, start_s, end_s, text FROM segments "
-                            "WHERE meeting_id = ? ORDER BY idx", [m["id"]])
-    finally:
-        con.close()
-    return m | {"started_at": _iso(m["started_at"]), "turns": turns_}
+    """One kept meeting file, named by its id or a prefix of it."""
+    ms = [m for _, m in stored(project)]
+    exact = [m for m in ms if m["id"] == ref]
+    found = exact or sorted((m for m in ms if m["id"].startswith(ref)), key=lambda m: m["id"])
+    if not found:
+        raise SystemExit(f"echtpy: no meeting {ref}; see echtpy meetings")
+    if len(found) > 1:
+        raise SystemExit(f"echtpy: {ref} names {len(found)} meetings: {', '.join(m['id'] for m in found)}")
+    m = found[0]
+    # float() as the store's DOUBLE columns give: a file written by hand may hold an integer time.
+    return {"id": m["id"], "title": m["title"], "started_at": m["started_at"].isoformat(),
+            "turns": [{"segment_id": segment_id(m["id"], t["idx"]), "idx": t["idx"], "speaker": t["speaker"],
+                       "start_s": float(t["start"]), "end_s": float(t["end"]), "text": t["text"]}
+                      for t in m["turns"]]}
 
 
 def render_show(m: dict) -> str:
