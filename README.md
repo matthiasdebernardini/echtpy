@@ -250,7 +250,7 @@ Real Claude Code history cannot be published. Besides secrets that pass through 
 
 The gate reads text files, every cell of every Parquet file, every property in a Relate file, every object in a git bundle, and the raw bytes of anything else. It was shown to fail on a planted key before it was trusted. Its rules and that test are in [EVALUATION.md](EVALUATION.md#the-privacy-gate-rule-by-rule).
 
-On the committed demo the gate reads 244 files: 11,716 lines of text, 9,844 Parquet cells, 270 graph values and 42 git objects. The 160 files of the comparison's trials are among them. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`. The gate is meant for what gets published, such as the demo. Run on the whole repository, it also flags its own test fixtures, the examples in its own rules, and the home folder named in the devcontainer's settings.
+On the committed demo it finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`. What it reads there, and what it flags when run on the whole repository, are in [EVALUATION.md](EVALUATION.md#the-gate-on-the-committed-demo).
 
 ## Limits
 
@@ -261,11 +261,11 @@ The ones to know before trusting an answer. The full list is in [EVALUATION.md](
 - **Rule 3 is the weakest, and the other two are not certain.** Rule 3 checks who wrote a commit, not where it was made, so a trusted author's commit made elsewhere and fetched later is still tied when one session's long shell call covers its times. Rule 2 checks neither where the `git commit` ran nor whether it succeeded, and rule 1 matches a printed 7-character hash with no check of the time.
 - **The exact edit is best effort.** Files written by shell commands have no exact edit, and on three real projects it was found for 1, 7 and 1 of 30 random lines (measured before the 2026-12-05 fixes).
 - **A session kept from outside the repo is kept whole**, with its prompts and tool calls about other projects, one more reason never to share or commit a store.
-- **Git keeps whole seconds.** A commit's time has no fraction, so a commit is taken to cover its whole second: an edit or a prompt in that second counts as before the commit, also when it really came just after it.
+- **Git keeps whole seconds**, so an edit or a prompt in a commit's second counts as before the commit, also when it really came just after it.
 - **A task is tied to work only by its id**, in the commit message or in a prompt of the session sent before the commit. Nothing reads the meeting to find tasks.
 - **Tasks and meetings live in `.echtpy-log/`.** A checkout that does not have that folder, such as a cloud agent's fresh clone, has no tasks or meetings, because git ignores the folder.
 - **The hook is Python only.** An app in another language writes `errors.jsonl` and `logs.jsonl` itself, in the format under [Other languages](#other-languages). `why` for lines, commits and text works for any language.
-- **A log record is what a handler emitted.** A custom handler that overrides `handle` without calling the base class is not seen, and neither is a redaction done in a formatter. A `QueueHandler` or a `MemoryHandler` only passes a record on, and it is kept when the handler behind it emits it: records still in the queue or the buffer at a crash are lost. Through a `QueueHandler` a record also loses its exception, takes its place in the order when the listener emits it (which can be after an error that came later), carries the listener's process when the queue crosses processes, and is kept twice when the same logger also has a direct handler. A record that a handler is still emitting while another thread's error is recorded can fall on either side of that error. The committed demo holds no log records, so log records are measured on generated data only (see EVALUATION.md).
+- **A log record is what a handler emitted.** A custom `handle`, a redaction in a formatter, a `QueueHandler` and a `MemoryHandler` each change what is kept or where it falls in the order, as the [full list](EVALUATION.md#limits) says. The committed demo holds no log records, so log records are measured on generated data only (see EVALUATION.md).
 - **Claude Code only.** The transcript format is Claude Code's, and it is not a documented, stable format. Tested with Claude Code 2.1.334 and 2.1.336.
 - **The gate is a net, not a proof.** It does not find a secret that is split across lines, encoded or compressed inside a file it reads as text.
 - **One demo, one small app.** The evaluation's numbers come from 4 sessions and 6 commits. They show how the tools behave, not how they scale.
@@ -274,7 +274,7 @@ The ones to know before trusting an answer. The full list is in [EVALUATION.md](
 
 The rules ask for this, and so it is here and in the submission text.
 
-Before echtpy I built a private system called echt, started on 2026-08-24. It is not public. echtpy shares ideas with it and no code: every file in this repository was written from 2026-12-02 on. The agent that wrote echtpy's code was barred from reading echt's repository and worked from written notes about echt's design.
+Before echtpy I built echt, a private system started on 2026-08-24 and not public. echtpy shares ideas with it and no code: every file in this repository was written from 2026-12-02 on, and the agent that wrote echtpy's code was barred from reading echt's repository and worked from written notes about echt's design.
 
 | | echt (private, from 2026-08-24) | echtpy (this repository, from 2026-12-02) |
 |---|---|---|
@@ -313,6 +313,6 @@ uv sync
 uv run pytest -q      # no key needed
 ```
 
-On 2026-12-03 the repository was cloned into two clean Linux containers, Debian on arm64 and the Codespaces base image on amd64, and run with no model key. In the Codespaces image the setup script, every command under "Try it" and the whole test suite ran, and all were correct. Those runs have not been repeated with the 178 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
+On 2026-12-03 the repository was cloned into two clean Linux containers, Debian on arm64 and the Codespaces base image on amd64, and run with no model key. In the Codespaces image the setup script, every command then listed under "Try it" (for the demo of that day; the list for today's demo is under [Check it yourself, with no key](EVALUATION.md#check-it-yourself-with-no-key)) and the whole test suite ran, and all were correct. Those runs have not been repeated with the 178 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
 
 Python 3.13, `relate-db` 1.5.0 (the Relate command line is pinned to the same version: an older one cannot read a newer store), DuckDB 2.x. `PLAN.md` is the design and what was measured before building.

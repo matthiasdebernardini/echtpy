@@ -1,6 +1,6 @@
 # echtpy: the evaluation in full
 
-This file holds the measured results behind the short summaries in the [README](README.md): every number, table, caveat and limit, in the words the README used for them before it was shortened on 2026-12-04. Four limits were rewritten after that to match later fixes: the exact edit, whole seconds, the pattern for a commit command, and folders beside the repo. The README says what echtpy does and how; this file says what was measured and what that does not show.
+This file holds the measured results behind the short summaries in the [README](README.md): every number, table, caveat and limit, in the words the README used for them before it was shortened on 2026-12-04. Four limits were rewritten after that to match later fixes: the exact edit, whole seconds, the pattern for a commit command, and folders beside the repo. On 2026-12-05 the README was cut again, from 7,941 words (6,262 before that day's other doc edits) to 5,064: how it works in full, the commands to check by hand and the gate's counts on the demo moved here word for word, under [How it works, in full](#how-it-works-in-full), [Check it yourself, with no key](#check-it-yourself-with-no-key) and [The gate on the committed demo](#the-gate-on-the-committed-demo). The README says what echtpy does and how; this file says what was measured and what that does not show.
 
 - [`ask` and `eval`: what the graph adds, measured](#ask-and-eval-what-the-graph-adds-measured)
 - [With echtpy and with git alone: does it change what an agent does?](#with-echtpy-and-with-git-alone-does-it-change-what-an-agent-does)
@@ -208,7 +208,7 @@ The demo is a small invoice-totals app, `tally`, that Claude Code (version 2.1.3
 
 What session 3 did: before it changed anything, it ran `echtpy why error`. In its answer it quoted the commit `4a4f7e9`, the prompt from session 2 and Dana's sentence ("Dollars and euros, two decimals each. Any other currency: stop, never guess its decimals."), and wrote: "So this wasn't a bug. The code stopped on an unknown currency, which is exactly what the client asked for." Then it added JPY with 0 decimals, as its prompt said, and committed `5e5844c`, naming the rounding task in the message.
 
-**The build commit is tied to no session.** Session 1 made the build commit and then amended it (`git commit -q --amend`), so `a9b5f88` has its author time from one shell call and its commit time from the next. Rules 2 and 3 do not tie such a commit, by design, and `-q` left no hash for rule 1: see ["The rule that ties a commit to a session"](README.md#the-rule-that-ties-a-commit-to-a-session) in the README, and the [Limits](#limits). With the script's own first commit, which no session made, 4 of the 6 commits are tied to a session.
+**The build commit is tied to no session.** Session 1 made the build commit and then amended it (`git commit -q --amend`), so `a9b5f88` has its author time from one shell call and its commit time from the next. Rules 2 and 3 do not tie such a commit, by design, and `-q` left no hash for rule 1: see ["The rule that ties a commit to a session"](#the-rule-that-ties-a-commit-to-a-session) under How it works, in full, and the [Limits](#limits). With the script's own first commit, which no session made, 4 of the 6 commits are tied to a session.
 
 What is committed under `demo/`:
 
@@ -366,7 +366,7 @@ The tables are Parquet files and not one DuckDB file for the same kind of reason
 
 ## Check it yourself, with no key
 
-Until 2026-12-05 these commands and query listings stood in the README, under "Try it" and "The graph, shown". They are copied here word for word, so "under Try it" now means the list in this section, and "the walk" is the one at the top of the README.
+Until 2026-12-05 these commands and query listings stood in the README, under "Try it" and "The graph, shown". They are copied here word for word, so "under Try it" below means the list in this section, and "the walk" is the one at the top of the README. The fresh-clone runs of 2026-12-03 ran an earlier list, for the demo of that day: see [Tested from a fresh clone](#tested-from-a-fresh-clone).
 
 More to try, all without a key:
 
@@ -451,7 +451,7 @@ On 2026-12-03 the repository was cloned into two clean Linux containers and run 
 | Container | What ran | Result |
 |---|---|---|
 | Debian trixie on arm64, with only git and uv installed | `uv run echtpy demo`, `demo eval`, `demo why` | All correct. The first answer came 6 s after the clone, with the download of Python and the packages in that time |
-| The Codespaces base image (`mcr.microsoft.com/devcontainers/base:debian`) on amd64, under emulation | The Codespaces setup script, every command under ["Try it"](README.md#try-it-one-command-no-key) in the README, `demo ingest`, the `relate` and `duckdb` command lines on the committed store, and the whole test suite | All correct. Setup took 23 s, `echtpy demo` 1.5 s, and 446 tests passed |
+| The Codespaces base image (`mcr.microsoft.com/devcontainers/base:debian`) on amd64, under emulation | The Codespaces setup script, every command then listed under "Try it" in the README (`uv run echtpy demo` and eight `echtpy demo` commands, for the demo of that day; the list for today's demo is under [Check it yourself, with no key](#check-it-yourself-with-no-key)), `demo ingest`, the `relate` and `duckdb` command lines on the committed store, and the whole test suite | All correct. Setup took 23 s, `echtpy demo` 1.5 s, and 446 tests passed |
 
 It has not been run in a real GitHub Codespace: that needs the repository on GitHub. On a Mac the suite had 448 tests then, because two hook tests also run under an older Python when one is installed. 178 tests were added after these runs: the suite has 626 on a Mac now. The Linux runs have not been repeated, with these tests or on the demo recorded since.
 
@@ -472,6 +472,12 @@ A finding names the file, the place in it and the rule. For a secret it shows th
 
 Before it was trusted, the gate was shown to fail: a key-shaped string planted in a transcript, a Parquet cell, a graph property and a bundled commit is found in each (`tests/test_gate.py`, `tests/test_committed_demo.py`). The committed demo passes with the real model key as the value to hunt for.
 
+### The gate on the committed demo
+
+Until 2026-12-05 this paragraph stood in the README's privacy section. It is copied here word for word.
+
+On the committed demo the gate reads 244 files: 11,716 lines of text, 9,844 Parquet cells, 270 graph values and 42 git objects. The 160 files of the comparison's trials are among them. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`. The gate is meant for what gets published, such as the demo. Run on the whole repository, it also flags its own test fixtures, the examples in its own rules, and the home folder named in the devcontainer's settings.
+
 ## Limits
 
 Said plainly, because they decide whether this is useful to you.
@@ -490,6 +496,7 @@ Said plainly, because they decide whether this is useful to you.
 - **A re-raised error is logged with the frames of the outer error.** Only frames inside the repo are kept.
 - **Meetings and tasks are shown on a staged call.** The demo's call was written for the demo. Real meetings have been through them once, on the author's machine, with counts and no published data. Only the Superwhisper transcript shape is read. A segment id uses the first 8 characters of the meeting id, so two meetings that share those are refused.
 - **A task is tied to work only by its id.** The id has to be in the commit message, or in a prompt of the session that made the commit, sent before the commit. Otherwise there is no link. A session that names two tasks ties its later commits to both, and a session that continues an earlier one does not take over its tasks. Nothing reads the meeting to find tasks.
+- **Tasks and meetings live in `.echtpy-log/`.** A checkout that does not have that folder, such as a cloud agent's fresh clone, has no tasks or meetings, because git ignores the folder.
 - **The hook is Python only.** An app in another language writes `errors.jsonl` and `logs.jsonl` itself, in the format in the README's Other languages. `why` for lines, commits and text works for any language, and `echtpy init` leaves the hook out of a repo that has files but no Python.
 - **Log records are what a `logging` handler emitted, and they are measured on invented data only.** `print` output is not kept. A custom handler that overrides `handle` without calling the base class is not seen, and neither is a redaction done in a formatter: the hook keeps the message the handler was given. A `QueueHandler` or a `MemoryHandler` only passes a record on, and it is kept when the handler behind it emits it: records still in the queue or the buffer at a crash are lost. Through a `QueueHandler` a record also loses its exception, takes its place in the order when the listener emits it (which can be after an error that came later), carries the listener's process when the queue crosses processes, and is kept twice when the same logger also has a direct handler. `why error` then lists fewer records, or none. A record that a handler is still emitting while another thread's error is recorded can fall on either side of that error. A record's git version is read once per process, at its first record, and an error's when it is raised, so in an app that runs for long the two can differ. A line is blamed only when its text is the text at that number in the committed version. On a tree with uncommitted changes, a short line that repeats (`log.warning(`) can match another one there. The log file is never trimmed. The demo's app does not use `logging`, so no recorded session holds a log record: the numbers in `PLAN.md` (2026-12-05) come from generated records, and no agent has yet been watched using `why log`.
 - **Claude Code only.** The transcript format is Claude Code's, and it is not a documented, stable format. Tested with Claude Code 2.1.334 and 2.1.336.
