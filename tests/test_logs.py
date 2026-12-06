@@ -120,6 +120,16 @@ def test_a_bad_line_is_skipped_and_reported(fx, proj, con, capsys, bad):
     assert list(rows(con)) == ["log_0000000000000001"]
 
 
+@pytest.mark.parametrize("lid", ["log_", "log_0123456789abcdef0", "log_ABCD0123456789ab", "log_0000 0001",
+                                 "l1", 7])
+def test_a_log_id_not_log_and_1_to_16_lowercase_hex_is_a_bad_line(fx, proj, con, capsys, lid):
+    """why takes only this shape as a log id, so a record stored under another could not be named."""
+    write(proj, [line(lid, None), line("log_0123456789abcdef", None)])
+    logs.load(con, proj)
+    assert "echtpy: skipped 1 malformed line(s) in logs.jsonl" in capsys.readouterr().err
+    assert list(rows(con)) == ["log_0123456789abcdef"]
+
+
 def test_a_record_appended_to_a_cut_off_line_is_recovered(fx, proj, con, capsys):
     cut = line("log_0000000000000001", fx.commits["C4"])[:70]
     proj.logs_log.write_text(cut + line("log_0000000000000002", fx.commits["C4"]) + "\n", encoding="utf-8")

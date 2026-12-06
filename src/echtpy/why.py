@@ -681,7 +681,8 @@ def newer_logs(project: Project) -> bool:
 
 def _unstored_commit(project: Project, target: str) -> str | None:
     """Why git knows the commit target names while the store does not, or None when git does not
-    know it either. A branch or tag made of hex letters (cafe) names some other commit: not this."""
+    know it either, or knows it only as an amended-away commit named by fewer than 7 letters. A
+    branch or tag made of hex letters (cafe) names some other commit: not this."""
     out = _git(project, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{target}^{{commit}}")
     h = out.stdout.strip()
     if out.returncode != 0 or not h.startswith(target.lower()):
@@ -689,6 +690,10 @@ def _unstored_commit(project: Project, target: str) -> str | None:
     # Ingest stores what `git log --all` lists; a commit amended or rebased away is not listed.
     if h in _git(project, "rev-list", "--all").stdout.split():
         return f"commit {h[:7]} is in git but not in the store; run echtpy ingest"
+    # Below git's 7-letter short id a hex word (beef, 2026) is likelier a search than a commit
+    # nobody can see any more, and unreachable commits pile up with every amend.
+    if len(target) < 7:
+        return None
     return (f"commit {h[:7]} is in git but no longer in the history (amended or rebased away), "
             "so ingest does not store it")
 

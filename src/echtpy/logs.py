@@ -28,8 +28,11 @@ def parse(raw: str, lineno: int) -> dict:
     file = text(r["file"])
     if file == "" or (file is None) != (r["line"] is None):
         raise ValueError("a file without a line, or a line without a file")
+    # The id is checked here, as why reads it, so an id stored is one why takes as a log id.
+    if not isinstance(r["id"], str) or not re.fullmatch(r"log_[0-9a-f]{1,16}", r["id"]):
+        raise ValueError(f"not log_ and 1 to 16 lowercase hex digits: {r['id']!r}")
     return {
-        "log_id": text(r["id"], required=True), "logged_at": utc(text(r["ts"], required=True)),
+        "log_id": r["id"], "logged_at": utc(text(r["ts"], required=True)),
         "level": text(r.get("level")), "logger": text(r.get("logger")),
         "message": text(r["message"], required=True), "exc": text(r["exc"]),
         "file": file, "line": None if file is None else line(r["line"]),

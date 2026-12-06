@@ -1316,6 +1316,26 @@ def test_stale_store_says_run_ingest(fx_logs, capsys, engine):
     assert tied in user_error(fx, capsys, "error", *engine)
 
 
+@pytest.mark.parametrize("engine", [[], ["--sql"]])
+def test_a_short_hex_word_that_only_an_amended_commit_starts_with_is_text(fx, capsys, engine):
+    """A word of 4 to 6 hex letters (beef, 2026) is a search unless a stored or listed commit
+    starts with it: a commit amended away is no reason to refuse it. From 7, git's own short id,
+    the refusal stands; a listed commit not yet stored is refused at any length."""
+    fixture._git(fx.repo, "commit", "-q", "--allow-empty", "-m", "late", when="2026-12-09T09:00:00+00:00")
+    gone = fixture._git(fx.repo, "rev-parse", "HEAD")
+    assert user_error(fx, capsys, gone[:4], *engine) == (
+        f"echtpy: commit {gone[:7]} is in git but not in the store; run echtpy ingest\n")
+    fixture._git(fx.repo, "commit", "-q", "--amend", "--allow-empty", "-m", "late, reworded",
+                 when="2026-12-09T09:00:00+00:00")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    assert not any(h.startswith(gone[:4]) for h in fixture._git(fx.repo, "rev-list", "--all").split())
+    for word in (gone[:4], gone[:6]):
+        status, out, err = run(fx, capsys, word, "--json", *engine)
+        assert (status, json.loads(out)["kind"], err) == (0, "text", ""), word
+    assert "no longer in the history" in user_error(fx, capsys, gone[:7], *engine)
+
+
 def compact(line: str) -> str:
     """The same record in the compact JSON an app in another language writes."""
     return json.dumps(json.loads(line), separators=(",", ":"))
