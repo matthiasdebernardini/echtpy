@@ -18,7 +18,7 @@ import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -40,10 +40,11 @@ MAX_LOG_HITS = 2 # call sites whose log records a text target matched
 MAX_LOGS = 5     # log records shown before an error
 MAX_COMMITS = 5  # commits shown under a prompt hit
 SHOWN = 100      # characters of a prompt shown on one line
+TAIL_READ = 1 << 16  # bytes of logs.jsonl read at a time, from its end, to find its last record
 MAX_TASKS = 3    # tasks shown under one commit
 MAX_HISTORY = 25 # versions of a line why --history follows
 SIMILAR = 0.5    # how alike (difflib ratio) a replaced line must be to count as an earlier version,
-                 # when a change replaced several lines
+                 # unless a change swapped one line for one line
 
 # A run's start at or before the commit c, which covers its whole second (meetings.by_commit).
 RUN_BY_COMMIT = meetings.by_commit("r.ms", "c.ms")
@@ -615,48 +616,67 @@ def _unstored(name: str, file: str) -> str:
     return f"{name} is in {file} but not in the store; run echtpy ingest"
 
 
+def _epoch_ms(t: datetime) -> int:
+    """t in epoch milliseconds as DuckDB's epoch_ms gives them: rounded, half away from zero."""
+    us = (t - datetime(1970, 1, 1)) // timedelta(microseconds=1)
+    ms, rest = divmod(abs(us), 1000)
+    return (ms + (rest >= 500)) * (1 if us >= 0 else -1)
+
+
 def _newest_raw_error(project: Project) -> str | None:
-    """The id of the newest error in errors.jsonl, as ingest would read it; a later line wins a
-    tie in the same millisecond. Errors are few, so the file is read whole."""
+    """The id of the newest error in errors.jsonl, as ingest would store it (a repeated id keeps
+    its last line) and as both engines order them: by the millisecond, then the later line.
+    Errors are few, so the file is read whole."""
     if not project.errors_log.is_file():
         return None
-    rows = errors.read(project.errors_log, errors.parse, errors.ENTRY_START, report=False)
-    newest = max(rows, key=lambda r: (r["occurred_at"], r["source_line"]), default=None)
+    rows = {r["error_id"]: r for r in errors.read(project.errors_log, errors.parse, errors.ENTRY_START,
+                                                  report=False)}
+    newest = max(rows.values(), key=lambda r: (_epoch_ms(r["occurred_at"]), r["source_line"]), default=None)
     return newest and newest["error_id"]
 
 
-def newer_logs(project: Project) -> bool:
-    """Whether the last record in logs.jsonl is missing from the store, so `why log` answers an
-    older one. Only the file's tail is read: 64 KiB, doubled until it holds one whole line."""
-    path = project.logs_log
-    if not path.is_file():
-        return False
-    size, window = path.stat().st_size, 1 << 16
-    with path.open("rb") as f:
-        while True:
-            start = max(0, size - window)
-            f.seek(start)
-            lines = [x for x in f.read().decode("utf-8", "replace").splitlines() if x.strip()]
-            # The window's first line can start mid-record, unless the window starts the file.
-            whole = lines if start == 0 else lines[1:]
-            if whole or start == 0:
-                break
-            window *= 2
-    if not whole:
-        return False
-    raw = whole[-1]
+def _log_row(raw: str) -> dict | None:
+    """One line of logs.jsonl as ingest reads it, or None for a line ingest skips."""
     try:
-        row = logs.parse(raw, 0)
+        return logs.parse(raw, 0)
     except errors.BAD_LINE:
         # The same recovery as ingest's: a whole record appended to a line cut off mid-write.
         entry = errors.last_entry(raw, logs.ENTRY_START)
         if entry is None:
-            return False
+            return None
         try:
-            row = logs.parse(entry, 0)
+            return logs.parse(entry, 0)
         except errors.BAD_LINE:
-            return False
-    return not _stored(project, "logs", "log_id", row["log_id"])
+            return None
+
+
+def _last_raw_log(project: Project) -> str | None:
+    """The id of the last record in logs.jsonl that ingest would read, or None. The file is read
+    from its end, TAIL_READ bytes at a time, so a large one is not read whole: an app killed
+    mid-write leaves a last line that holds no record, and the one before it is the last."""
+    path = project.logs_log
+    if not path.is_file():
+        return None
+    with path.open("rb") as f:
+        end, rest = f.seek(0, os.SEEK_END), b""
+        while end > 0:
+            start = max(0, end - TAIL_READ)
+            f.seek(start)
+            lines = (f.read(end - start) + rest).split(b"\n")
+            # The first piece can start mid-line, unless the read starts the file: keep it for the next.
+            rest = lines.pop(0) if start > 0 else b""
+            for raw in reversed(lines):
+                if (row := _log_row(raw.decode("utf-8", "replace"))) is not None:
+                    return row["log_id"]
+            end = start
+    return None
+
+
+def newer_logs(project: Project) -> bool:
+    """Whether the last record in logs.jsonl is missing from the store, so `why log` answers an
+    older one."""
+    last = _last_raw_log(project)
+    return last is not None and not _stored(project, "logs", "log_id", last)
 
 
 def _unstored_commit(project: Project, target: str) -> str | None:
@@ -685,7 +705,7 @@ def resolve(project: Project, target: str) -> dict:
     What git, errors.jsonl or tasks.jsonl holds and the store lacks is refused with "run echtpy
     ingest": a commit, the newest error, an id. Text search answers from the last ingest.
     """
-    if target == "error" or re.fullmatch(r"err_[0-9a-f]{0,10}", target):
+    if target == "error" or re.fullmatch(r"err_[0-9a-f]{0,16}", target):
         # `why error` would explain an older error than the newest one the app wrote.
         newest = _newest_raw_error(project) if target == "error" else None
         if newest and not _stored(project, "errors", "error_id", newest):
@@ -1131,6 +1151,10 @@ def log_answer(src: Sources, target: dict) -> tuple[dict, float]:
     took: the record, then the same walk as an error's from the line that logged it. Its commit is
     the one ingest blamed for that line at the version that ran."""
     rows = src.sql(LOG_FACTS_SQL, {"prefix": target["log"]})
+    # The usual first run: ingest before the app logged anything, so newer_logs never gets to warn.
+    if not rows and (last := _last_raw_log(src.project)):
+        raise UserError(f"the newest record in {src.project.logs_log.name}, {last}, is not in the store; "
+                        "run echtpy ingest")
     if not rows:
         raise UserError("no log records in the store")
     r = rows[0]

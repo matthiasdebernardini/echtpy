@@ -1345,3 +1345,65 @@ def test_newer_logs_recovers_a_compact_record_after_a_cut_off_line(fx_logs, caps
     assert status == 0 and json.loads(out)["log"]["id"] == fixture.LOG_NO_FILE
     assert err == ("echtpy: logs.jsonl has records newer than the store; this is the newest stored record. "
                    "Run echtpy ingest for the newer ones\n")
+
+
+def test_newest_error_ties_on_the_engines_millisecond_not_the_microsecond(fx, capsys):
+    """Both engines order errors by epoch_ms, then by line: an error appended in the same
+    millisecond but a few microseconds earlier is the newest once ingested."""
+    first, later = "err_00000000e5", "err_00000000e6"
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, first, 0, "store.py", 6) | {"ts": "2026-12-09T10:00:00.123400Z"})
+                + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, later, 0, "store.py", 6) | {"ts": "2026-12-09T10:00:00.123100Z"})
+                + "\n")
+    for engine in ([], ["--sql"]):
+        assert user_error(fx, capsys, "error", *engine) == (
+            f"echtpy: the newest error in errors.jsonl, {later}, is not in the store; run echtpy ingest\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    assert both_engines(fx, capsys, "error")["error"]["id"] == later
+
+
+def test_log_with_an_empty_store_and_records_waiting_says_run_ingest(fx, capsys):
+    """The first run: ingest found no log records, then the app logged one."""
+    late_log = "log_00000000000000e7"
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(log_line(fx, late_log, fx.commits["C5"], None, None, None))
+    for engine in ([], ["--sql"]):
+        assert user_error(fx, capsys, "log", *engine) == (
+            f"echtpy: the newest record in logs.jsonl, {late_log}, is not in the store; run echtpy ingest\n")
+
+
+def test_newer_logs_walks_back_past_a_cut_off_last_line(fx_logs, capsys, monkeypatch):
+    """The app appended records and was killed writing the next: its last line is cut off and holds
+    no whole record, so the record before it is the newest. Small reads make the walk cross several."""
+    fx = fx_logs
+    monkeypatch.setattr(why, "TAIL_READ", 50)
+    with (fx.log / "logs.jsonl").open("a") as f:
+        for n in range(3):
+            f.write(log_line(fx, f"log_00000000000000e{n}", fx.commits["C5"], None, None, None, seq=n + 1))
+        f.write(log_line(fx, "log_00000000000000e3", fx.commits["C5"], None, None, None)[:70])
+    for engine in ([], ["--sql"]):
+        status, out, err = run(fx, capsys, "log", "--json", *engine)
+        assert status == 0 and json.loads(out)["log"]["id"] == fixture.LOG_NO_FILE
+        assert err == ("echtpy: logs.jsonl has records newer than the store; this is the newest stored record. "
+                       "Run echtpy ingest for the newer ones\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    status, out, err = run(fx, capsys, "log", "--json")
+    assert (status, err) == (0, "") and json.loads(out)["log"]["id"] == "log_00000000000000e2"
+
+
+def test_an_error_id_of_sixteen_hex_digits_is_an_error_id(fx, capsys):
+    """An app in another language may write up to 16 hex digits; why takes the id it stores."""
+    long_id = "err_0123456789abcdef"
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, long_id, 0, "store.py", 6)) + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    for target in (long_id, long_id[:15]):
+        a = both_engines(fx, capsys, target)
+        assert a["kind"] == "error" and a["error"]["id"] == long_id

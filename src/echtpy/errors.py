@@ -122,8 +122,11 @@ def parse(raw: str, lineno: int) -> dict:
     frames = [{"file": text(f["file"], required=True), "line": line(f["line"]), "function": text(f.get("function")),
                **({"text": text(f["text"])} if "text" in f else {})} for f in raw_frames]
     inner = frames[-1] if frames else {}
+    # The id is checked here, as why reads it, so an id stored is one why takes as an error id.
+    if not isinstance(r["id"], str) or not re.fullmatch(r"err_[0-9a-f]{1,16}", r["id"]):
+        raise ValueError(f"not err_ and 1 to 16 lowercase hex digits: {r['id']!r}")
     return {
-        "error_id": text(r["id"], required=True), "occurred_at": utc(text(r["ts"], required=True)),
+        "error_id": r["id"], "occurred_at": utc(text(r["ts"], required=True)),
         "exc_type": text(r.get("type")), "message": text(r.get("message")),
         "file": inner.get("file"), "line": inner.get("line"), "function": inner.get("function"),
         "text": inner.get("text"),  # not a column: only blame reads it

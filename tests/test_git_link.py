@@ -492,3 +492,12 @@ def test_a_line_past_the_end_does_not_cost_the_other_lines_their_blame(env):
     errors.load(con, proj)
     assert dict(con.execute("SELECT error_id, blame_commit FROM errors").fetchall()) == {
         "err_00000000e1": sha, "err_00000000e2": sha, "err_00000000e3": None}
+
+
+@pytest.mark.parametrize("eid", ["err_", "err_0123456789abcdef0", "err_00000000AB", "err_0000 0001", "e1"])
+def test_an_error_id_not_err_and_1_to_16_lowercase_hex_is_a_bad_line(env, capsys, eid):
+    repo, proj, con = env
+    write_log(proj, [json.dumps({**GOOD, "id": eid}), json.dumps({**GOOD, "id": "err_0123456789abcdef"})])
+    errors.load(con, proj)
+    assert "skipped 1 malformed" in capsys.readouterr().err
+    assert con.execute("SELECT error_id FROM errors").fetchall() == [("err_0123456789abcdef",)]
