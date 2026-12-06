@@ -389,6 +389,29 @@ def test_a_finding_never_shows_a_character_of_a_password(tmp_path, password):
     assert_found(report, "secret", tmp_path / "blob.bin", password, password[:4])
 
 
+@pytest.mark.parametrize("line, shown", [
+    ('{"url":"https://u:p@a.com","email":"alice@corp.com"}',
+     ["url-password, 1 characters", "alice@corp.com"]),
+    ("https://u:p@a.com?to=alice@corp.com", ["url-password, 1 characters", "alice@corp.com"]),
+    ('{"url":"http://localhost:8080","email":"alice@corp.com"}', ["alice@corp.com"]),
+    ("http://localhost:80?u=sam@echtpy.invalid", []),
+])
+def test_url_password_stays_inside_the_authority(tmp_path, line, shown):
+    # A later address on the same line is not part of the password, and a port is not one.
+    f = tmp_path / "notes.txt"
+    f.write_text(line + "\n")
+    assert [x.shown for x in scan(f).findings] == shown
+
+
+def test_url_password_after_a_user_name_with_an_at(tmp_path):
+    # The user name is an address: the password is still masked, never shown as an email.
+    f = tmp_path / "notes.txt"
+    f.write_text("https://alice@corp.com:s3cr3tPass@api.corp.com/v1\n")
+    report = scan(f, allow_emails=["*@corp.com"])
+    assert_found(report, "secret", f, "s3cr3tPass", "s3cr3")
+    assert [x.shown for x in report.findings] == ["url-password, 10 characters"]
+
+
 @pytest.mark.parametrize("template", [
     '{{"headers": {{"Authorization": "Bearer {token}"}}}}',
     "headers = {{'authorization': 'bearer {token}'}}",

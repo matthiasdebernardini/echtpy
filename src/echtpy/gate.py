@@ -35,8 +35,8 @@ return. Compressed bytes are not unpacked, so the raw-bytes pass finds only what
 A credential format is matched only where a word starts, so one glued to a letter or digit before
 it is not found by its shape. The credential formats are the well-known ones listed in
 SECRET_PATTERNS; a key with no known shape is found only when it is given as an exact secret
-through its environment variable. A URL password with an unescaped '/' in it is cut at the slash,
-so its tail can show as an email.
+through its environment variable. A URL password with an unescaped / ? # " ' < > , { } [ ] ( )
+or space in it is cut there, so its tail can show as an email.
 """
 import bisect
 import errno
@@ -68,9 +68,12 @@ SECRET_PATTERNS = [
     ("stripe", START + r"(?:sk|rk)_live_[0-9A-Za-z]{16,}"),
     ("private-key", "-{5}BEGIN[A-Z ]* PRIVATE" + r" KEY-{5}"),
     ("jwt", START + r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
-    # scheme://user:password@host, the password running to the last '@' of the authority. Without
-    # this rule the email rule would show the password.
-    ("url-password", r"[A-Za-z][A-Za-z0-9+.\-]*://[^/\s:@]*:([^\s/]+)@"),
+    # scheme://user:password@host, the password running to the last '@' of the authority. The user
+    # may hold '@' (an address as user name). Nothing crosses a character that ends an authority
+    # or a quoted value, so a later address on the line is not taken for the end of a password.
+    # Without this rule the email rule would show the password.
+    ("url-password", r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s/?#\"'<>,{}\[\]():]*:"
+                     r"([^\s/?#\"'<>,{}\[\]()]+)@"),
     # As a header line, a JSON member or a Python dict item: "authorization": "bearer ...".
     # A token has a digit in it: "Bearer YOUR_TOKEN_HERE" in documentation is not one.
     ("bearer", r"(?i:authorization)[\"']?\s*[:=,]\s*[\"']?(?i:bearer)\s+"
