@@ -1,8 +1,12 @@
 """Step 1's check: ingest the invented project end to end through the command line."""
+import fcntl
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import threading
+import time
 
 import duckdb
 import pytest
@@ -150,6 +154,38 @@ def test_open_readers_do_not_block_ingest(fx, capsys):
             h.close()
     assert not list(fx.store.glob(".build-*"))
     assert sorted(p.name for p in fx.store.iterdir()) == ["links.rl", "tables", "views.sql"]
+
+
+def test_a_second_ingest_waits_for_the_first(fx, capsys):
+    first = ingest(fx, capsys)
+    # The test plays the first ingest by holding the store's lock. Each os.open is its own
+    # open file description, so flock blocks the thread below as it would another process.
+    fd = os.open(fx.store, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    result = []
+
+    def second():
+        try:
+            cli.main([*fx.args(), "ingest", "--json"])
+            result.append("ok")
+        except BaseException as e:
+            result.append(e)
+
+    thread = threading.Thread(target=second)
+    thread.start()
+    try:
+        time.sleep(0.3)
+        assert thread.is_alive()
+        assert not list(fx.store.glob(".build-*"))
+    finally:
+        os.close(fd)
+        thread.join(timeout=30)
+    assert not thread.is_alive()
+    assert result == ["ok"]
+    assert sorted(p.name for p in fx.store.iterdir()) == ["links.rl", "tables", "views.sql"]
+    out = json.loads(capsys.readouterr().out)
+    del out["seconds"]
+    assert out == first
 
 
 def test_command_line_output(fx):

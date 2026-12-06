@@ -18,24 +18,12 @@ from echtpy import schema
 BUILD_PREFIX = ".build-"
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def remove_stale_builds(store: Path) -> None:
-    """Remove build directories whose process is gone; a live one may be another ingest."""
+    """Remove build directories left by an ingest that did not finish; the caller holds the store's lock."""
     if not store.is_dir():
         return
     for d in store.glob(BUILD_PREFIX + "*"):
-        pid = d.name[len(BUILD_PREFIX):]
-        if not pid.isdigit() or int(pid) == os.getpid() or not _alive(int(pid)):
-            shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def new_build(store: Path) -> Path:

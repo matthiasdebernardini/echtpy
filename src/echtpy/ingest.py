@@ -1,4 +1,6 @@
 """One full rebuild of a project's tables and links from its raw sources."""
+import fcntl
+import os
 import time
 
 from echtpy import asks, errors, gittables, linker, links, logs, meetings, store, transcripts
@@ -62,33 +64,39 @@ def run(project: Project) -> dict:
         last = now
 
     project.store.mkdir(parents=True, exist_ok=True)
-    store.remove_stale_builds(project.store)
-    build = store.new_build(project.store)
-    con = store.open_staging(build)
+    # One ingest at a time per store; the lock is on the directory itself, so the store gains no file.
+    lock = os.open(project.store, os.O_RDONLY)
+    fcntl.flock(lock, fcntl.LOCK_EX)
     try:
-        transcripts.load(con, project)
-        lap("transcripts")
-        gittables.load(con, project)
-        lap("git")
-        errors.load(con, project)
-        lap("errors")
-        logs.load(con, project)
-        lap("logs")
-        asks.load(con, project)
-        lap("asks")
-        meetings.load(con, project)
-        lap("meetings")
-        linker.link(con, project)
-        lap("link")
-        con.execute(FINISH)
-        lap("finish")
-        tables = store.write_tables(con, build)
-        lap("tables")
+        store.remove_stale_builds(project.store)
+        build = store.new_build(project.store)
+        con = store.open_staging(build)
+        try:
+            transcripts.load(con, project)
+            lap("transcripts")
+            gittables.load(con, project)
+            lap("git")
+            errors.load(con, project)
+            lap("errors")
+            logs.load(con, project)
+            lap("logs")
+            asks.load(con, project)
+            lap("asks")
+            meetings.load(con, project)
+            lap("meetings")
+            linker.link(con, project)
+            lap("link")
+            con.execute(FINISH)
+            lap("finish")
+            tables = store.write_tables(con, build)
+            lap("tables")
+        finally:
+            con.close()
+        nodes, rels, _ = links.build(build / "tables", build / "links.rl")
+        lap("links")
+        store.publish(build, project.store)
+        lap("publish")
+        seconds["total"] = round(time.perf_counter() - t_start, 3)
     finally:
-        con.close()
-    nodes, rels, _ = links.build(build / "tables", build / "links.rl")
-    lap("links")
-    store.publish(build, project.store)
-    lap("publish")
-    seconds["total"] = round(time.perf_counter() - t_start, 3)
+        os.close(lock)
     return {"tables": tables, "nodes": nodes, "relationships": rels, "seconds": seconds}
