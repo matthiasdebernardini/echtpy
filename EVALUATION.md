@@ -492,7 +492,7 @@ On 2026-12-03 the repository was cloned into two clean Linux containers and run 
 
 Until 2026-12-05 the README's Development section summed these runs up in these words. On 2026-12-03 the repository was cloned into two clean Linux containers, Debian on arm64 and the Codespaces base image on amd64, and run with no model key. In the Codespaces image the setup script, every command then listed under "Try it" (for the demo of that day; the list for today's demo is under [Check it yourself, with no key](EVALUATION.md#check-it-yourself-with-no-key)) and the whole test suite ran, and all were correct.
 
-It has not been run in a real GitHub Codespace: that needs the repository on GitHub. On a Mac the suite had 448 tests then, because two hook tests also run under an older Python when one is installed. 178 tests were added after these runs: the suite has 626 on a Mac now. The Linux runs have not been repeated, with these tests or on the demo recorded since.
+It has not been run in a real GitHub Codespace: that needs the repository on GitHub. On a Mac the suite had 448 tests then, because two hook tests also run under an older Python when one is installed. 329 tests were added after these runs: the suite has 777 on a Mac now. The Linux runs have not been repeated, with these tests or on the demo recorded since.
 
 ## The privacy gate, rule by rule
 

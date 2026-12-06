@@ -307,6 +307,6 @@ uv sync
 uv run pytest -q      # no key needed
 ```
 
-On 2026-12-03 the repository was cloned into two clean Linux containers and run with no model key. Those runs have not been repeated with the 178 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
+On 2026-12-03 the repository was cloned into two clean Linux containers and run with no model key. Those runs have not been repeated with the 329 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
 
 Python 3.13, `relate-db` 1.5.0 (the Relate command line is pinned to the same version: an older one cannot read a newer store), DuckDB 2.x. `PLAN.md` is the design and what was measured before building.
