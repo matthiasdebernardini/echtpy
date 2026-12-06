@@ -88,12 +88,13 @@ RETURN s.id AS session, s.date AS date, s.prompts AS prompts, r.index AS index, 
 # pid only, and lines from older hooks have none. source_line is unique, so no other tie-break.
 ERROR_FACTS = """\
 MATCH (x:Error) WHERE x.id STARTS WITH $prefix
-WITH count(x) AS matches
-MATCH (e:Error) WHERE e.id STARTS WITH $prefix
+WITH count(x) AS prefix_matches, sum(CASE WHEN x.id = $prefix THEN 1 ELSE 0 END) AS exact_matches
+MATCH (e:Error) WHERE (exact_matches > 0 AND e.id = $prefix) OR (exact_matches = 0 AND e.id STARTS WITH $prefix)
 OPTIONAL MATCH (e)-[a:AT]->(f:File)
 OPTIONAL MATCH (e)-[:BLAMES]->(c:Commit)
 RETURN e.id AS id, e.ms AS ms, e.type AS type, e.message AS message, e.sha AS sha, e.dirty AS dirty,
-  f.path AS file, a.line AS line, a.function AS function, c.hash AS blamed, matches,
+  f.path AS file, a.line AS line, a.function AS function, c.hash AS blamed,
+  CASE WHEN exact_matches > 0 THEN 1 ELSE prefix_matches END AS matches,
   e.source_line AS source_line
 ORDER BY ms DESC, source_line DESC LIMIT 1"""
 
@@ -185,12 +186,16 @@ FROM agent_runs r JOIN sessions s ON s.session_id = r.session_id
 WHERE r.run_id = $run"""
 
 ERROR_FACTS_SQL = """\
+WITH m AS (
+  SELECT count(*) AS prefix_matches, count(*) FILTER (WHERE error_id = $prefix) AS exact_matches
+  FROM errors WHERE starts_with(error_id, $prefix))
 SELECT e.error_id AS id, epoch_ms(e.occurred_at) AS ms, e.exc_type AS type, e.message, e.git_sha AS sha,
   e.dirty, e.file, e.line, e.function, c.hash AS blamed,
-  (SELECT count(*) FROM errors x WHERE starts_with(x.error_id, $prefix)) AS matches
+  CASE WHEN m.exact_matches > 0 THEN 1 ELSE m.prefix_matches END AS matches
 FROM errors e
+CROSS JOIN m
 LEFT JOIN commits c ON c.hash = e.blame_commit
-WHERE starts_with(e.error_id, $prefix)
+WHERE (m.exact_matches > 0 AND e.error_id = $prefix) OR (m.exact_matches = 0 AND starts_with(e.error_id, $prefix))
 ORDER BY ms DESC, e.source_line DESC LIMIT 1"""
 
 # A task's sentence and meeting, as FROM and SAID hold them.
@@ -266,15 +271,14 @@ LIMIT $max_rows"""
 # them cost 7 s of graph build (tool calls stay out for the same reason). So every fact about a
 # record below is SQL for Cypher too; from the commit its line blames on, the engine walks as before.
 
-# The newest log record whose id starts with $prefix ("" for any). resolve has already made a
-# prefix name exactly one record.
+# The newest log record when $prefix is "", or the exact resolved id when $prefix names one.
 LOG_FACTS_SQL = """\
 SELECT l.log_id AS id, epoch_ms(l.logged_at) AS ms, l.level, l.logger, l.message, l.exc, l.git_sha AS sha,
   l.dirty, l.file, l.line, l.function, l.text, l.launch_id AS launch, l.pid, l.seq, l.blame_commit,
   c.hash AS blamed
 FROM logs l
 LEFT JOIN commits c ON c.hash = l.blame_commit
-WHERE starts_with(l.log_id, $prefix)
+WHERE $prefix = '' OR l.log_id = $prefix
 ORDER BY l.logged_at DESC, l.source_line DESC, l.log_id DESC LIMIT 1"""
 
 # What the same process of the same launch logged before an error: its seq is one counter shared
@@ -587,8 +591,11 @@ def _task_matches(project: Project, prefix: str) -> list[str]:
 
 
 def _log_matches(project: Project, prefix: str) -> tuple[int, str | None]:
-    """How many log records the prefix matches, and the first id; a count, since logs are many."""
+    """How many log records the prefix matches, and the first id; an exact id wins over longer
+    ids that start with it."""
     parquet = store.literal(str(project.tables / "logs.parquet"))
+    if duckdb.execute(f"SELECT 1 FROM read_parquet({parquet}) WHERE log_id = ? LIMIT 1", [prefix]).fetchone():
+        return 1, prefix
     return duckdb.execute(f"SELECT count(*), min(log_id) FROM read_parquet({parquet}) WHERE starts_with(log_id, ?)",
                           [prefix]).fetchone()
 
@@ -602,14 +609,15 @@ def _stored(project: Project, table: str, column: str, id_: str) -> bool:
                           [id_]).fetchone()[0] > 0
 
 
-def _in_raw(path: Path, prefix: str) -> bool:
-    """Whether the hook's file at path holds a record whose id starts with prefix. A byte search
-    for an entry start with any JSON spacing, so even a large logs.jsonl is not parsed; it runs
-    only when the store has no match."""
+def _in_raw(path: Path, prefix: str, exact: bool = False) -> bool:
+    """Whether the hook's file at path holds a record whose id starts with (or equals, when exact)
+    prefix. A byte search for an entry start with any JSON spacing, so even a large logs.jsonl is
+    not parsed."""
     if not path.is_file() or path.stat().st_size == 0:
         return False
+    tail = '"' if exact else ""
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
-        return re.search((errors.ID_START + re.escape(prefix)).encode(), m) is not None
+        return re.search((errors.ID_START + re.escape(prefix) + tail).encode(), m) is not None
 
 
 def _unstored(name: str, file: str) -> str:
@@ -721,7 +729,7 @@ def resolve(project: Project, target: str) -> dict:
         return {"kind": "log", "target": target, "log": ""}
     if re.fullmatch(r"log_[0-9a-f]{0,16}", target):
         n, first = _log_matches(project, target)
-        if not n and _in_raw(project.logs_log, target):
+        if (not n and _in_raw(project.logs_log, target)) or (n and first != target and _in_raw(project.logs_log, target, exact=True)):
             raise UserError(_unstored(target, project.logs_log.name))
         if not n:
             raise UserError(f"no log record {target} in the store")
@@ -886,7 +894,9 @@ def _written(tool_input: str | None) -> list[str]:
     if not isinstance(args, dict):
         return []
     out = [args.get(k) for k in ("new_string", "content", "new_source")]
-    out += [e.get("new_string") for e in args.get("edits") or [] if isinstance(e, dict)]
+    edits = args.get("edits")
+    if isinstance(edits, list):
+        out += [e.get("new_string") for e in edits if isinstance(e, dict)]
     return [s for s in out if isinstance(s, str)]
 
 
@@ -1083,7 +1093,8 @@ def error_answer(src: Sources, target: str) -> tuple[dict, float]:
     at the version that ran. The exact edit looks for that line's text at that version.
     """
     e = ERROR_FACTS_BY_ENGINE[src.engine](src, "" if target == "error" else target)
-    if e is None and target != "error" and _in_raw(src.project.errors_log, target):
+    if target != "error" and ((e is None and _in_raw(src.project.errors_log, target))
+                              or (e is not None and e["id"] != target and _in_raw(src.project.errors_log, target, exact=True))):
         raise UserError(_unstored(target, src.project.errors_log.name))
     if e is None:
         raise UserError("no errors in the store" if target == "error" else f"no error {target} in the store")

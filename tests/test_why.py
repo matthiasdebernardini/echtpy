@@ -1427,3 +1427,45 @@ def test_an_error_id_of_sixteen_hex_digits_is_an_error_id(fx, capsys):
     for target in (long_id, long_id[:15]):
         a = both_engines(fx, capsys, target)
         assert a["kind"] == "error" and a["error"]["id"] == long_id
+
+
+def test_exact_short_error_and_log_ids_win_over_longer_ids_with_same_prefix(fx, capsys):
+    """A valid short id (1..16 hex digits) that prefixes another stored id is still addressable."""
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, "err_a1", 0, "store.py", 6) | {"ts": "2026-12-08T10:00:00Z"}) + "\n")
+        f.write(json.dumps(uncommitted_error(fx, "err_a1b2", 0, "store.py", 6) | {"ts": "2026-12-08T11:00:00Z"}) + "\n")
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(log_line(fx, "log_a1", fx.commits["C5"], None, None, None, message="short", seq=1,
+                         ts="2026-12-08T10:00:00.000+00:00"))
+        f.write(log_line(fx, "log_a1b2", fx.commits["C5"], None, None, None, message="longer", seq=2,
+                         ts="2026-12-08T11:00:00.000+00:00"))
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a_err = both_engines(fx, capsys, "err_a1")
+    assert a_err["error"]["id"] == "err_a1"
+    a_log = both_engines(fx, capsys, "log_a1")
+    assert a_log["log"]["id"] == "log_a1" and a_log["log"]["message"] == "short"
+    # A non-exact prefix matching both is still ambiguous in both engines.
+    for engine in ([], ["--sql"]):
+        assert "ambiguous" in user_error(fx, capsys, "err_a", *engine)
+        assert "ambiguous" in user_error(fx, capsys, "log_a", *engine)
+    # A newly appended short exact id says to run ingest even while a longer stored id shares its prefix.
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, "err_b1b2", 0, "store.py", 6) | {"ts": "2026-12-08T12:00:00Z"}) + "\n")
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(log_line(fx, "log_b1b2", fx.commits["C5"], None, None, None, message="stored long", seq=3,
+                         ts="2026-12-08T12:00:00.000+00:00"))
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, "err_b1", 0, "store.py", 6) | {"ts": "2026-12-08T12:01:00Z"}) + "\n")
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(log_line(fx, "log_b1", fx.commits["C5"], None, None, None, message="new short", seq=4,
+                         ts="2026-12-08T12:01:00.000+00:00"))
+    for engine in ([], ["--sql"]):
+        assert "run echtpy ingest" in user_error(fx, capsys, "err_b1", *engine)
+        assert "run echtpy ingest" in user_error(fx, capsys, "log_b1", *engine)
+
+
+def test_written_handles_non_list_edits():
+    assert why._written('{"edits": 123}') == []
