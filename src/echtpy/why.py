@@ -40,7 +40,8 @@ MAX_COMMITS = 5  # commits shown under a prompt hit
 SHOWN = 100      # characters of a prompt shown on one line
 MAX_TASKS = 3    # tasks shown under one commit
 MAX_HISTORY = 25 # versions of a line why --history follows
-SIMILAR = 0.5    # how alike (difflib ratio) a replaced line must be to count as an earlier version
+SIMILAR = 0.5    # how alike (difflib ratio) a replaced line must be to count as an earlier version,
+                 # when a change replaced several lines
 
 # A run's start at or before the commit c, which covers its whole second (meetings.by_commit).
 RUN_BY_COMMIT = meetings.by_commit("r.ms", "c.ms")
@@ -626,17 +627,12 @@ def resolve(project: Project, target: str) -> dict:
 # ---- the shared steps --------------------------------------------------------------------
 
 def blame(project: Project, path: str, line: int) -> dict:
-    """The commit that wrote the line in the working tree (None if not committed) and its text."""
+    """The commit that wrote the line in the working tree (None if not committed), the path that
+    commit wrote the line under (an older name when the file was renamed since) and its text."""
     lines = (project.repo / path).read_bytes().decode(errors="replace").splitlines()
     if not 1 <= line <= len(lines):
         raise UserError(f"{path} has {len(lines)} lines; line {line} is out of range")
-    out = _git(project, "blame", "--porcelain", "-L", f"{line},{line}", "--", path)
-    if out.returncode != 0:
-        raise UserError(f"git blame failed on {path}:{line}: {out.stderr.strip()}")
-    head, *rest = out.stdout.splitlines()
-    text = next(x[1:] for x in rest if x.startswith("\t"))
-    h = head.split()[0]
-    return {"hash": None if h == UNCOMMITTED else h, "text": text}
+    return _blame_at(project, None, path, line)
 
 
 def line_at(project: Project, sha: str, path: str, line: int) -> str | None:
@@ -761,15 +757,23 @@ def _nonspace(s: str) -> int:
     return len("".join(s.split()))
 
 
+def _whole(line: str, parts: list[str]) -> bool:
+    """Whether one line of a written text is the file line, leading and trailing whitespace aside."""
+    needle = line.strip()
+    return any(p.strip() == needle for p in parts)
+
+
 def _wrote(line: str, written: str) -> bool:
-    """Whether an edit-tool text wrote line, the file line as it is. An Edit replaces a span
-    inside the file, so the line is a prefix and its text's first line as written, or its last
-    line as written and a suffix, or a text of one line sits inside it; such a fragment counts
-    only when it is long enough (MIN_FRAGMENT). A fragment keeps its own whitespace: an indented
-    statement does not end an assignment, nor start a line without that indentation."""
-    if line.strip() in written:
-        return True
+    """Whether an edit-tool text wrote line, the file line as it is. The whole line counts only when
+    one line of the text is that line, indentation aside, not when it sits inside a longer written
+    line. An Edit replaces a span inside the file, so the line is a prefix and its text's first
+    line as written, or its last line as written and a suffix, or a text of one line sits inside
+    it; such a fragment counts only when it is long enough (MIN_FRAGMENT). A fragment keeps its own
+    whitespace: an indented statement does not end an assignment, nor start a line without that
+    indentation."""
     parts = written.split("\n")
+    if _whole(line, parts):
+        return True
     first, last = parts[0], parts[-1]
 
     def enough(fragment: str) -> bool:
@@ -809,7 +813,7 @@ def exact_edit(src: Sources, text: str, edited: list[dict], commit_ms: int) -> d
     if not rows:
         return no_edit
     # An edit that wrote the whole line wins over a later one that only wrote a piece found in it.
-    for wrote in (lambda s: needle in s, lambda s: _wrote(text, s)):
+    for wrote in (lambda s: _whole(text, s.split("\n")), lambda s: _wrote(text, s)):
         for r in rows:
             if any(wrote(s) for s in _written(r["tool_input"])):
                 e = run_of[r["id"]]
@@ -987,10 +991,16 @@ def _walk(src: Sources, out: dict, head: dict, sha: str | None, file: str | None
             out["line"] = {"path": file, "number": line, "text": text, "commit": None}
         return blame_ms
     b0 = time.perf_counter()
-    text = line_at(src.project, sha, file, line)
+    # The edits are looked up under the path the blamed commit wrote the line in, which a rename
+    # since can have changed.
+    try:
+        v = _blame_at(src.project, sha, file, line)
+    except UserError:  # the version that ran is gone from git since ingest
+        v = {"path": file, "text": None}
+    text, written = v["text"], v["path"]
     blame_ms = (time.perf_counter() - b0) * 1000
     out["line"] = {"path": file, "number": line, "text": text, "commit": blamed}
-    facts = FACTS[src.engine](src, blamed, file)
+    facts = FACTS[src.engine](src, blamed, written)
     out |= _commit_part(src, facts)
     if facts["made"] and text is not None:
         out["exact_edit"] = exact_edit(src, text, facts["edited"], facts["commit"]["ms"])
@@ -1074,7 +1084,9 @@ def answer(project: Project, target: str, engine: str = "cypher", history: bool 
                 blame_ms = (time.perf_counter() - b0) * 1000
                 commit_hash = b["hash"]
                 out["line"] = {"path": path, "number": t["line"], "text": b["text"], "commit": commit_hash}
-            facts = FACTS[engine](src, commit_hash, path)
+            # A committed line's edits are under the path its commit wrote it in; uncommitted
+            # edits are under today's.
+            facts = FACTS[engine](src, commit_hash, b["path"] if t["kind"] == "line" and commit_hash else path)
             if commit_hash is None:
                 texts = _prompt_texts(src, [e["run_id"] for e in facts["file_edits"]])
                 out["edits"] = [{"session": e["session"], "run_id": e["run_id"], "index": e["index"],

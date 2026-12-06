@@ -167,7 +167,7 @@ def test_several_replaced_lines_pick_the_most_similar(fx, capsys):
 
 def test_a_line_unlike_what_it_replaced_is_new():
     assert why._earlier("DECIMALS = {", ["from decimal import Decimal"], ["a", "DECIMALS = {"], 1) is None
-    assert why._earlier("x = 2", ["y = 1"], ["x = 2"], 0) == 0  # one line for one line
+    assert why._earlier("DECIMALS = {", ["from decimal import Decimal"], ["DECIMALS = {"], 0) == 0  # one line for one line, however unlike
     assert why._earlier("same", ["same", "same"], ["a", "same"], 1) == 1  # a tie keeps the offset
 
 

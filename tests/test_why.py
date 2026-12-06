@@ -481,6 +481,16 @@ def test_a_fragment_keeps_its_own_indentation():
     assert why.exact_edit(src, line, edited, 10_000)["found"]
 
 
+def test_a_line_inside_a_longer_written_line_is_not_its_edit():
+    # t0 wrote the line whole; t1, later, wrote a longer line that starts with it.
+    src, edited = edits_source("def f(items):\n    return total\n", "    return total_cost\n")
+    assert why.exact_edit(src, "    return total", edited, 10_000)["tool_call_id"] == "t0"
+    src, edited = edits_source("    return total_cost\n")
+    e = why.exact_edit(src, "    return total", edited, 10_000)
+    assert not e["found"] and e["reason"] == "the session edited the file 1 time but none wrote this text"
+    assert not why._wrote("    return total", "    return total_cost")
+
+
 def edit_calls(*calls: tuple[str, bool | None, int]) -> tuple[why.Sources, list[dict]]:
     """A store whose only session made one Edit call per (new_string, success, ms)."""
     con = duckdb.connect()
@@ -621,6 +631,37 @@ def test_error_prefix(fx, capsys):
     a = answer(fx, capsys, fixture.ERR_BLAMED[:-1])
     assert a["target"] == fixture.ERR_BLAMED[:-1]
     check_error(fx, a, fixture.ERR_BLAMED)
+
+
+def test_exact_edit_follows_a_rename(fx, capsys):
+    # The line was written as store.py:2 and committed in C2; the file is new_store.py today.
+    fixture._git(fx.repo, "mv", "store.py", "new_store.py")
+    fixture._git(fx.repo, "commit", "-q", "-m", "rename store", when="2026-12-09T10:00:00+00:00")
+    rename = fixture._git(fx.repo, "rev-parse", "HEAD")
+    error_id = "err_00000000c3"
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps({"id": error_id, "ts": "2026-12-09T11:00:00Z", "type": "ZeroDivisionError",
+                            "message": "division by zero", "sha": rename, "dirty": False,
+                            "frames": [{"file": "new_store.py", "line": 2, "function": "total"}]}) + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    for engine in ([], ["--sql"]):
+        for target in ("new_store.py:2", error_id):
+            status, out, _ = run(fx, capsys, target, "--json", *engine)
+            assert status == 0, (target, engine)
+            a = json.loads(out)
+            assert a["line"]["commit"] == fx.commits["C2"] and a["line"]["path"] == "new_store.py", (target, engine)
+            e = a["exact_edit"]
+            assert e["found"] and e["tool_call_id"] == fx.tool_calls["s1_write"], (target, engine)
+    # The version that ran is gone from git; the commit that wrote the line is still there.
+    fixture._git(fx.repo, "reset", "-q", "--hard", "HEAD~1")
+    fixture._git(fx.repo, "reflog", "expire", "--expire=now", "--all")
+    fixture._git(fx.repo, "gc", "-q", "--prune=now")
+    for engine in ([], ["--sql"]):
+        status, out, _ = run(fx, capsys, error_id, "--json", *engine)
+        assert status == 0, engine
+        a = json.loads(out)
+        assert a["line"]["commit"] == fx.commits["C2"] and a["line"]["text"] is None, engine
 
 
 def test_ambiguous_and_unknown_error(fx, capsys):
