@@ -19,6 +19,10 @@ fnox.local.toml
 # The demo's history unpacked from demo/app.bundle by echtpy demo.
 /demo-app/
 
+# What a broken-off demo/record/compare.sh run leaves beside a results folder.
+/demo/*.new.*/
+/demo/*.old.*/
+
 # The model key for local runs. Never committed.
 .env
 

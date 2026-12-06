@@ -423,6 +423,8 @@ def check_folder(folder: Path, model: str) -> None:
         try:
             g = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            g = None
+        if not isinstance(g, dict):  # cut off mid-write, or JSON that is not an object
             fail(f"{path} is not a grade: the folder holds a broken trial")
         if g.get("dry_run") or g.get("model") != model:
             held = "a dry run" if g.get("dry_run") else g.get("model")

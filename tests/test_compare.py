@@ -423,6 +423,15 @@ def test_check_stops_a_run_into_a_folder_of_another_model_or_a_dry_run(tmp_path)
     assert "holds trials of a dry run" in str(stop.value)
 
 
+@pytest.mark.parametrize("text", ["", '{"model": "m"', "[]"], ids=["empty", "cut off", "not an object"])
+def test_check_stops_on_a_grade_that_is_not_one(tmp_path, text):
+    (tmp_path / "told-1").mkdir()
+    (tmp_path / "told-1" / "grade.json").write_text(text, encoding="utf-8")
+    with pytest.raises(SystemExit) as stop:
+        compare.main(["check", str(tmp_path), "m"])
+    assert "is not a grade" in str(stop.value)
+
+
 @pytest.mark.parametrize("folder, counts", [
     ("compare", {"git": (0, 0), "echtpy": (6, 10), "told": (9, 10), "instructed": (10, 0)}),
     ("compare-sonnet", {"git": (0, 0), "echtpy": (0, 0), "told": (7, 10), "instructed": (10, 0)}),
