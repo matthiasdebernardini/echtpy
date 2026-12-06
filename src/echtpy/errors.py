@@ -138,9 +138,9 @@ BAD_LINE = (ValueError, KeyError, TypeError, OverflowError)
 ENTRY_START = '{"id": "err_'  # how the hook starts every line
 
 
-def read(path, parse, entry_start: str):
+def read(path, parse, entry_start: str, report: bool = True):
     """Each row of a log the hook appends, in file order. A bad line is skipped, and the count of
-    them is reported on stderr once the file is read."""
+    them is reported on stderr once the file is read, unless report is False."""
     skipped = 0
     with path.open(encoding="utf-8", errors="replace") as f:
         for lineno, raw in enumerate(f, 1):
@@ -157,7 +157,7 @@ def read(path, parse, entry_start: str):
                 except BAD_LINE:
                     continue
             yield row
-    if skipped:
+    if skipped and report:
         print(f"echtpy: skipped {skipped} malformed line(s) in {path.name}", file=sys.stderr)
 
 

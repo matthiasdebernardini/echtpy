@@ -153,6 +153,10 @@ def run(args: argparse.Namespace) -> None:
         except why.UserError as e:
             print(f"echtpy: {e}", file=sys.stderr)
             raise SystemExit(2)
+        # A running app logs all the time, so refusing would lock `why log` out: answer and say so.
+        if args.target == "log" and why.newer_logs(proj):
+            print(f"echtpy: {proj.logs_log.name} has records newer than the store; this is the newest stored record. "
+                  "Run echtpy ingest for the newer ones", file=sys.stderr)
         queries = answer.pop("queries")
         if args.json:
             print(json.dumps(answer | ({"queries": queries} if args.show_query else {}), ensure_ascii=False))

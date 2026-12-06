@@ -673,6 +673,23 @@ def test_ambiguous_and_unknown_error(fx, capsys):
     assert "no error err_ff" in user_error(fx, capsys, "err_ff", "--sql")
 
 
+def test_text_and_files_starting_with_err_are_not_error_ids(fx, capsys):
+    """Only "error" and err_ plus up to 10 hex characters (the hook's id) name an error; a file
+    err_handler.py is still a file and err_code is still text."""
+    fixture._commit(fx.repo, {"err_handler.py": "x = 1\n"}, "err handler", datetime(2026, 12, 8, 9, 0, 0))
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    for engine in ((), ("--sql",)):
+        status, out, _ = run(fx, capsys, "err_handler.py:1", "--json", *engine)
+        assert status == 0, engine
+        a = json.loads(out)
+        assert a["kind"] == "line" and a["line"]["path"] == "err_handler.py", engine
+        status, out, _ = run(fx, capsys, "err_code", "--json", *engine)
+        assert status == 0, engine
+        assert json.loads(out)["kind"] == "text", engine
+    assert "no error err_ff" in user_error(fx, capsys, "err_ff")
+
+
 def test_no_errors_at_all(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
     fx = fixture.build(tmp_path)
@@ -1190,3 +1207,77 @@ def test_show_query_log_pastes_run_in_duckdb(fx_logs, capsys):
         got = duckdb_pastes(fx_logs, capsys, fixture.ERR_BLAMED, *engine)
         assert all(r in got for r in fixture.LOGS_BEFORE_BLAMED)
         assert fixture.LOG_TOTAL_AGAIN in duckdb_pastes(fx_logs, capsys, "summing", *engine)
+
+
+# ---- a store older than the raw files ---------------------------------------------------------
+
+@pytest.mark.parametrize("engine", [[], ["--sql"]])
+def test_stale_store_says_run_ingest(fx_logs, capsys, engine):
+    """What git, errors.jsonl, logs.jsonl or tasks.jsonl holds and the store does not is never
+    answered as something else: why says to ingest, or for `why log` answers and warns."""
+    fx = fx_logs
+    ingest = "run echtpy ingest"
+
+    # (a) A commit made since the ingest is not text.
+    fixture._git(fx.repo, "commit", "-q", "--allow-empty", "-m", "late", when="2026-12-09T09:00:00+00:00")
+    new = fixture._git(fx.repo, "rev-parse", "HEAD")
+    assert user_error(fx, capsys, new[:10], *engine) == (
+        f"echtpy: commit {new[:7]} is in git but not in the store; {ingest}\n")
+
+    # (b) Amended away, ingest cannot store it: it must not say to ingest.
+    fixture._git(fx.repo, "commit", "-q", "--amend", "--allow-empty", "-m", "late, reworded",
+                 when="2026-12-09T09:00:00+00:00")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    err = user_error(fx, capsys, new[:10], *engine)
+    assert f"commit {new[:7]} is in git but no longer in the history" in err and ingest not in err
+
+    # (c) A branch named in hex letters names some other commit: still text, with no alarm.
+    fixture._git(fx.repo, "branch", "cafe")
+    if not any(h.startswith("cafe") for h in fixture._git(fx.repo, "rev-list", "--all").split()):
+        status, out, err = run(fx, capsys, "cafe", "--json", *engine)
+        assert (status, json.loads(out)["kind"], err) == (0, "text", "")
+
+    # (d) A newer error: `why error` would explain an older one.
+    late_error = "err_00000000f6"
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, late_error, 0, "store.py", 6) | {"ts": "2026-12-09T10:00:00Z"})
+                + "\n")
+    assert user_error(fx, capsys, "error", *engine) == (
+        f"echtpy: the newest error in errors.jsonl, {late_error}, is not in the store; {ingest}\n")
+    assert user_error(fx, capsys, late_error, *engine) == (
+        f"echtpy: {late_error} is in errors.jsonl but not in the store; {ingest}\n")
+
+    # (e) A newer log record: `why log` still answers, and says newer ones wait.
+    late_log = "log_00000000000000f7"
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(log_line(fx, late_log, fx.commits["C5"], None, None, None, ts="2026-12-09T10:00:00.000+00:00"))
+    status, out, err = run(fx, capsys, "log", "--json", *engine)
+    assert status == 0 and json.loads(out)["log"]["id"] == fixture.LOG_NO_FILE
+    assert err == ("echtpy: logs.jsonl has records newer than the store; this is the newest stored record. "
+                   "Run echtpy ingest for the newer ones\n")
+    assert user_error(fx, capsys, late_log, *engine) == (
+        f"echtpy: {late_log} is in logs.jsonl but not in the store; {ingest}\n")
+
+    # (f) A task added since the ingest.
+    late_task = "task_000000f8"
+    (fx.log / "tasks.jsonl").write_text(json.dumps(
+        {"id": late_task, "segment_id": "seg_0000000000_0", "title": "ship it", "ts": "2026-12-09T10:00:00Z"}) + "\n")
+    assert user_error(fx, capsys, late_task, *engine) == (
+        f"echtpy: {late_task} is in tasks.jsonl but not in the store; {ingest}\n")
+
+    # (g) After an ingest every one of them answers, with nothing on stderr.
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    for target, kind in ((late_error, "error"), ("error", "error"), ("log", "log"), (late_log, "log"),
+                         (late_task, "task")):
+        status, out, err = run(fx, capsys, target, "--json", *engine)
+        assert (status, json.loads(out)["kind"], err) == (0, kind, ""), target
+    assert json.loads(run(fx, capsys, "error", "--json", *engine)[1])["error"]["id"] == late_error
+    assert json.loads(run(fx, capsys, "log", "--json", *engine)[1])["log"]["id"] == late_log
+
+    # A tie in the same millisecond goes to the later line, as ingest orders them.
+    tied = "err_00000000f9"
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, tied, 0, "store.py", 6) | {"ts": "2026-12-09T10:00:00Z"}) + "\n")
+    assert tied in user_error(fx, capsys, "error", *engine)

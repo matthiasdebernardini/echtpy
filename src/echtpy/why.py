@@ -10,6 +10,7 @@ search, the log records, the exact edit, the answer's shape and its rendering ar
 both engines give the same answer.
 """
 import json
+import mmap
 import os
 import re
 import shlex
@@ -23,7 +24,7 @@ from pathlib import Path
 import duckdb
 import relate
 
-from echtpy import meetings, schema, store
+from echtpy import errors, logs, meetings, schema, store
 from echtpy.project import Project
 
 UNCOMMITTED = "0" * 40
@@ -579,20 +580,108 @@ def _log_matches(project: Project, prefix: str) -> tuple[int, str | None]:
                           [prefix]).fetchone()
 
 
+# ---- what the raw files hold that the store does not -------------------------------------
+# Read straight from the files and the tables, never through Sources, so no query is recorded.
+
+def _stored(project: Project, table: str, column: str, id_: str) -> bool:
+    parquet = store.literal(str(project.tables / f"{table}.parquet"))
+    return duckdb.execute(f"SELECT count(*) FROM read_parquet({parquet}) WHERE {column} = ?",
+                          [id_]).fetchone()[0] > 0
+
+
+def _in_raw(path: Path, prefix: str) -> bool:
+    """Whether the hook's file at path holds a record whose id starts with prefix. A byte search,
+    so even a large logs.jsonl is not parsed; it runs only when the store has no match."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+        return m.find(f'{{"id": "{prefix}'.encode()) != -1
+
+
+def _unstored(name: str, file: str) -> str:
+    return f"{name} is in {file} but not in the store; run echtpy ingest"
+
+
+def _newest_raw_error(project: Project) -> str | None:
+    """The id of the newest error in errors.jsonl, as ingest would read it; a later line wins a
+    tie in the same millisecond. Errors are few, so the file is read whole."""
+    if not project.errors_log.is_file():
+        return None
+    rows = errors.read(project.errors_log, errors.parse, errors.ENTRY_START, report=False)
+    newest = max(rows, key=lambda r: (r["occurred_at"], r["source_line"]), default=None)
+    return newest and newest["error_id"]
+
+
+def newer_logs(project: Project) -> bool:
+    """Whether the last record in logs.jsonl is missing from the store, so `why log` answers an
+    older one. Only the file's tail is read: 64 KiB, doubled until it holds one whole line."""
+    path = project.logs_log
+    if not path.is_file():
+        return False
+    size, window = path.stat().st_size, 1 << 16
+    with path.open("rb") as f:
+        while True:
+            start = max(0, size - window)
+            f.seek(start)
+            lines = [x for x in f.read().decode("utf-8", "replace").splitlines() if x.strip()]
+            # The window's first line can start mid-record, unless the window starts the file.
+            whole = lines if start == 0 else lines[1:]
+            if whole or start == 0:
+                break
+            window *= 2
+    if not whole:
+        return False
+    raw = whole[-1]
+    try:
+        row = logs.parse(raw, 0)
+    except errors.BAD_LINE:
+        # The same recovery as ingest's: a whole record appended to a line cut off mid-write.
+        try:
+            row = logs.parse(raw[raw.rindex(logs.ENTRY_START, 1):], 0)
+        except errors.BAD_LINE:
+            return False
+    return not _stored(project, "logs", "log_id", row["log_id"])
+
+
+def _unstored_commit(project: Project, target: str) -> str | None:
+    """Why git knows the commit target names while the store does not, or None when git does not
+    know it either. A branch or tag made of hex letters (cafe) names some other commit: not this."""
+    out = _git(project, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{target}^{{commit}}")
+    h = out.stdout.strip()
+    if out.returncode != 0 or not h.startswith(target.lower()):
+        return None
+    # Ingest stores what `git log --all` lists; a commit amended or rebased away is not listed.
+    if h in _git(project, "rev-list", "--all").stdout.split():
+        return f"commit {h[:7]} is in git but not in the store; run echtpy ingest"
+    return (f"commit {h[:7]} is in git but no longer in the history (amended or rebased away), "
+            "so ingest does not store it")
+
+
 def resolve(project: Project, target: str) -> dict:
     """What the target names: {"kind": "error" | "log" | "task" | "line" | "commit" | "text", ...}.
 
     A line carries "path" (relative to the repo root) and "line"; a commit carries "hash"; a
     task carries "task"; a log record carries "log", its whole id, or "" for "log", the newest.
-    Anything shaped like a task or log record id or its prefix must name one; other text that
-    starts with task_ or log_ (log_level) is searched as before.
+    Anything shaped like an error, task or log record id or its prefix must name one; other text
+    that starts with err_, task_ or log_ (err_code, log_level) is searched as text, and a
+    file:line names a line.
+
+    What git, errors.jsonl or tasks.jsonl holds and the store lacks is refused with "run echtpy
+    ingest": a commit, the newest error, an id. Text search answers from the last ingest.
     """
-    if target.startswith("err_") or target == "error":
+    if target == "error" or re.fullmatch(r"err_[0-9a-f]{0,10}", target):
+        # `why error` would explain an older error than the newest one the app wrote.
+        newest = _newest_raw_error(project) if target == "error" else None
+        if newest and not _stored(project, "errors", "error_id", newest):
+            raise UserError(f"the newest error in {project.errors_log.name}, {newest}, is not in the store; "
+                            "run echtpy ingest")
         return {"kind": "error", "target": target}
     if target == "log":
         return {"kind": "log", "target": target, "log": ""}
     if re.fullmatch(r"log_[0-9a-f]{0,16}", target):
         n, first = _log_matches(project, target)
+        if not n and _in_raw(project.logs_log, target):
+            raise UserError(_unstored(target, project.logs_log.name))
         if not n:
             raise UserError(f"no log record {target} in the store")
         if n > 1:
@@ -600,6 +689,8 @@ def resolve(project: Project, target: str) -> dict:
         return {"kind": "log", "target": target, "log": first}
     if re.fullmatch(r"task_[0-9a-f]{0,8}", target):
         ids = _task_matches(project, target)
+        if not ids and any(r["task_id"].startswith(target) for r in meetings.read_tasks(project)[0]):
+            raise UserError(_unstored(target, meetings.TASKS_FILE))
         if not ids:
             raise UserError(f"no task {target} in the store")
         if len(ids) > 1:
@@ -621,6 +712,8 @@ def resolve(project: Project, target: str) -> dict:
             return {"kind": "commit", "target": target, "hash": hashes[0]}
         if len(hashes) > 1:
             raise UserError(f"commit prefix {target} is ambiguous: it matches {len(hashes)} commits")
+        if why_not := _unstored_commit(project, target):
+            raise UserError(why_not)
     return {"kind": "text", "target": target}
 
 
@@ -941,6 +1034,8 @@ def error_answer(src: Sources, target: str) -> tuple[dict, float]:
     at the version that ran. The exact edit looks for that line's text at that version.
     """
     e = ERROR_FACTS_BY_ENGINE[src.engine](src, "" if target == "error" else target)
+    if e is None and target != "error" and _in_raw(src.project.errors_log, target):
+        raise UserError(_unstored(target, src.project.errors_log.name))
     if e is None:
         raise UserError("no errors in the store" if target == "error" else f"no error {target} in the store")
     if target != "error" and e["matches"] > 1:
