@@ -30,9 +30,7 @@ root), or set PYTHONPATH to the root for an entry script in a subdirectory.
 """
 import datetime, functools, itertools, json, linecache, logging, os, subprocess, sys, threading, time, traceback, weakref
 
-ROOT, STARTED = os.path.dirname(os.path.realpath(__file__)), time.time()
-# One launch is one start of the app: a forked child shares it, a spawned child imports this again and gets its own.
-LAUNCH, _seq = "launch_" + os.urandom(6).hex(), itertools.count(1)
+ROOT, STARTED, LAUNCH, _seq = os.path.dirname(os.path.realpath(__file__)), time.time(), "launch_" + os.urandom(6).hex(), itertools.count(1)
 _local, _kept = threading.local(), {}
 
 
@@ -52,13 +50,9 @@ def _app(default, f, *a):
 # Empty output outside a repo; with --verify -q, also in a repo with no commits yet. git status
 # must not take the index lock: a commit running beside the app would fail on it.
 _git = lambda *a: _or("", lambda: subprocess.run(["git", "--no-optional-locks", "-C", ROOT, *a], capture_output=True, text=True).stdout.strip())
-_sha = lambda: _git("rev-parse", "--verify", "-q", "HEAD") or None
-_dirty = lambda: bool(_git("status", "--porcelain", "--untracked-files=no"))
-# A file that changed (or went) after the app started is not the code that ran: the version on disk,
-# the line and its text may all be newer. No version is logged then, so no commit is blamed.
-_changed = lambda rel: _or(STARTED + 1, os.path.getmtime, os.path.join(ROOT, rel)) > STARTED
-# Logs are many: git runs once per process, on the first record, not twice per record.
-_version = functools.lru_cache(None)(lambda: (_sha(), _dirty()))
+_sha, _dirty = (lambda: _git("rev-parse", "--verify", "-q", "HEAD") or None), (lambda: bool(_git("status", "--porcelain", "--untracked-files=no")))
+# A file that changed (or went) after the app started is not the code that ran; logs run git once per process.
+_changed, _version = (lambda rel: _or(STARTED + 1, os.path.getmtime, os.path.join(ROOT, rel)) > STARTED), functools.lru_cache(None)(lambda: (_sha(), _dirty()))
 
 
 def _place(path):
@@ -82,8 +76,7 @@ def _append(name, entry):
 
 def _record(exc_type, exc, tb):
     # The line's text lets echtpy check that the number still holds that line at the sha that ran.
-    frames = [{"file": rel, "line": f.lineno, "function": f.name, "text": f.line or None}
-              for f in traceback.extract_tb(tb) if (rel := _rel(f.filename))]
+    frames = [{"file": rel, "line": f.lineno, "function": f.name, "text": f.line or None} for f in traceback.extract_tb(tb) if (rel := _rel(f.filename))]
     _append("errors.jsonl", {"id": "err_" + os.urandom(5).hex(), "type": exc_type.__name__, "message": _app("<exception str() failed>", str, exc),
              "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
              # The seq is taken before git runs, or what other threads log meanwhile would count as before the error.
@@ -103,10 +96,10 @@ def _log(handler, record, r, before):
     # A record a library made is kept too; it names no repo line. The seq is taken before git runs.
     seq, rel, (sha, dirty), m = next(_seq), _rel(r.pathname), _version(), r.__dict__.get("message")
     e = r.exc_info[1] if isinstance(r.exc_info, tuple) and len(r.exc_info) == 3 else None
-    # The message this handler's formatter wrote: building it again would run each argument's __str__ twice. Not one a
-    # QueueHandler left earlier, nor one written before a filter replaced msg or args (a filter that formats to inspect).
+    # The message emit()'s formatter wrote after filters ran: building it again would run each argument's
+    # __str__ twice, while any message cached earlier by a QueueHandler or a filter is ignored.
     _append("logs.jsonl", {"id": "log_" + os.urandom(8).hex(), "ts": datetime.datetime.fromtimestamp(r.created, datetime.timezone.utc).isoformat(timespec="milliseconds"),
-             "level": r.levelname, "logger": r.name, "message": m if isinstance(m, str) and m is not before[0] and r.msg is before[1] and r.args is before[2] else _app("<log message formatting failed>", r.getMessage),
+             "level": r.levelname, "logger": r.name, "message": m if isinstance(m, str) and before and before[0] is r and m is not before[1] else _app("<log message formatting failed>", r.getMessage),
              "exc": f"{type(e).__name__}: {_app('<exception str() failed>', str, e)}" if isinstance(e, BaseException) else None,
              "file": rel, "line": rel and r.lineno, "function": rel and r.funcName, "text": rel and (linecache.getline(r.pathname, r.lineno).strip() or None),
              "sha": None if rel and _changed(rel) else sha, "dirty": dirty, "launch": LAUNCH, "pid": os.getpid(), "seq": seq})
@@ -114,12 +107,19 @@ def _log(handler, record, r, before):
 
 # Its names are bound now, so a log call during interpreter shutdown cannot raise on a cleared
 # global. What _log cannot reach by then, it does not keep.
+def _filter(self, record, previous=logging.Filterer.filter, local=_local, LogRecord=logging.LogRecord):
+    if rv := previous(self, record): local.before = (r := rv if isinstance(rv, LogRecord) else record, r.__dict__.get("message"))
+    return rv
+
+
 def _handle(self, record, previous=logging.Handler.handle, local=_local, keep=_log, or_=_or, LogRecord=logging.LogRecord):
     if getattr(local, "busy", False): return False
-    before, emitted = tuple(map(record.__dict__.get, ("message", "msg", "args"))), previous(self, record)
-    # Python 3.12 returns the record a filter put in its place: that one is what the handler emitted.
-    if emitted: or_(None, keep, self, record, emitted if isinstance(emitted, LogRecord) else record, before)
-    return emitted
+    prev, local.before = getattr(local, "before", None), None
+    try:
+        # Python 3.12 returns the record a filter put in its place: that one is what the handler emitted.
+        if emitted := previous(self, record): or_(None, keep, self, record, emitted if isinstance(emitted, LogRecord) else record, local.before)
+        return emitted
+    finally: local.before = prev
 
 
 # logging's report of a record it cannot format prints the call stack from the first frame outside
@@ -127,12 +127,8 @@ def _handle(self, record, previous=logging.Handler.handle, local=_local, keep=_l
 _or(None, lambda: setattr(_handle, "__code__", _handle.__code__.replace(co_filename=os.path.join(os.path.dirname(logging.__file__), "echtpy_hook.py"))))
 
 
-# Appends one error, given as sys.exc_info() gives it. Never raises: a logging hook must never
-# break the app it watches.
+# Appends one error, given as sys.exc_info() gives it; only an Exception (not KeyboardInterrupt/SystemExit) is an app error.
 record = lambda exc_type, exc, tb, or_=_or, rec=_record: or_(None, rec, exc_type, exc, tb)
-# KeyboardInterrupt and SystemExit end the app on purpose; only an Exception is the app's error.
 _app_error = lambda t, e, tb, record=record: issubclass(t, Exception) and record(t, e, tb)
-sys.excepthook = lambda *e, previous=sys.excepthook, app_error=_app_error: (app_error(*e), previous(*e))
-# A thread's error arrives as one argument whose first three fields are what sys.exc_info() gives.
-threading.excepthook = lambda a, previous=threading.excepthook, app_error=_app_error: (app_error(*a[:3]), previous(a))
-logging.Handler.handle = _handle
+sys.excepthook, threading.excepthook = (lambda *e, previous=sys.excepthook, app_error=_app_error: (app_error(*e), previous(*e))), (lambda a, previous=threading.excepthook, app_error=_app_error: (app_error(*a[:3]), previous(a)))
+logging.Handler.handle, logging.Handler.filter = _handle, _filter

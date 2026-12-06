@@ -257,7 +257,7 @@ def test_unwritable_log_does_not_break_the_app(app):
     blocked = str(app / "run.py" / "logs")
     out = run(app, "main", log=blocked)
     assert out.returncode == 1 and "KeyError: 'JPY'" in out.stderr
-    assert "echtpy" not in out.stderr.replace("echtpy_hook", "")
+    assert "echtpy" not in out.stderr.replace(str(app), "<app>").replace("echtpy_hook", "")
     out = run(app, "caught", log=blocked)
     assert out.returncode == 0 and out.stdout == "handled, carrying on\n" and out.stderr == ""
 
@@ -977,6 +977,71 @@ def test_a_filter_that_formats_the_record_before_redacting_it_is_kept_redacted(a
     out = case_unchanged(app, INSPECTING_FILTER, python=python)
     assert out.stdout == "sink: token <redacted>\n"
     assert kept(app, "message") == [("token <redacted>",)]
+
+
+IN_PLACE_MUTATING_FILTER = '''\
+import logging
+import sys
+
+
+class Sink(logging.Handler):
+    def emit(self, record):
+        print("sink:", record.getMessage())
+
+
+def redact(record):
+    # Formatting via either Formatter() or the handler itself caches record.message, then dict args redact in place.
+    fmt = sink.format(record) if sys.argv[1] == "handler" else logging.Formatter().format(record)
+    if "s3cret" in fmt:
+        record.args["token"] = "<redacted>"
+    return True
+
+
+log = logging.getLogger("app")
+log.propagate = False
+sink = Sink()
+sink.addFilter(redact)
+log.addHandler(sink)
+log.warning("token %(token)s", {"token": "s3cret"})
+'''
+
+
+@pytest.mark.parametrize("python", PYTHONS)
+@pytest.mark.parametrize("via", ["formatter", "handler"])
+def test_a_filter_that_redacts_mutable_args_in_place_is_kept_redacted(app, python, via):
+    out = case_unchanged(app, IN_PLACE_MUTATING_FILTER, via, python=python)
+    assert out.stdout == "sink: token <redacted>\n"
+    assert kept(app, "message") == [("token <redacted>",)]
+
+
+FILTER_AND_STATEFUL_ARG = '''\
+import itertools
+import logging
+import sys
+
+it = itertools.count(1)
+
+
+class Next:
+    def __str__(self):
+        return str(next(it))
+
+
+log = logging.getLogger("app")
+log.propagate = False
+handler = logging.StreamHandler(sys.stdout)
+handler.addFilter(lambda r: True)
+log.addHandler(handler)
+log.warning("next %s", Next())
+log.warning("next %s", Next())
+'''
+
+
+@pytest.mark.parametrize("python", PYTHONS)
+def test_a_handler_with_a_filter_formats_a_stateful_argument_only_once(app, python):
+    out = case_unchanged(app, FILTER_AND_STATEFUL_ARG, python=python)
+    assert out.stdout == "next 1\nnext 2\n"
+    assert kept(app, "message") == [("next 1",), ("next 2",)]
 
 
 THREADS = '''\
