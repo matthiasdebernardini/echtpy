@@ -35,6 +35,25 @@ def project(demo: Path) -> Project:
         subprocess.run(["git", "clone", "-q", str(demo / "app.bundle"), str(app)], check=True)
         # stderr, so the answer on stdout stays parseable with --json.
         print(f"echtpy: unpacked the demo's git history into {app}", file=sys.stderr)
+    # Checked on every run, reads too: blame against the wrong tree gives wrong answers, and ingest
+    # would rewrite the committed store from the wrong history.
+    if not _is_bundle(app, demo / "app.bundle"):
+        raise SystemExit(f"echtpy: {app} is not the demo's history from demo/app.bundle; "
+                         "delete it and run echtpy demo again")
     return projects.resolve(repo=app, store=demo / ".echtpy", log=demo / ".echtpy-log",
                             transcripts=demo / "transcripts",
                             recorded_root=json.loads((demo / "recorded.json").read_text())["recorded_root"])
+
+
+def _is_bundle(app: Path, bundle: Path) -> bool:
+    """Whether app is its own git repo with HEAD at the bundle's HEAD.
+
+    An empty or non-git directory would make git walk up to the echtpy clone around it; an older clone
+    would answer from older history. Extra refs added inside app while HEAD stays put still pass."""
+    # -C, not cwd=: a plain file at app is refused by git instead of raising here.
+    top = subprocess.run(["git", "-C", str(app), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode != 0 or Path(top.stdout.strip()) != app.resolve():
+        return False
+    head = subprocess.run(["git", "-C", str(app), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    heads = subprocess.run(["git", "bundle", "list-heads", str(bundle)], capture_output=True, text=True).stdout
+    return f"{head} HEAD" in heads.splitlines()

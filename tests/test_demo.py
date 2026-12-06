@@ -108,9 +108,37 @@ def test_outside_a_clone(tmp_path, capsys, monkeypatch):
     ["--recorded-root", "/r", "demo"],
     ["demo", "--transcripts", "t", "why", "error"],
     ["demo", "--log", "l", "ingest"],
-    ["demo", "demo"],
 ])
 def test_refuses_global_options(clone, capsys, args):
     _, root = clone
     assert "leave out --repo" in user_error(capsys, *args)
     assert not (root / "demo-app").exists()
+
+
+@pytest.mark.parametrize("args", [
+    ["demo", "gate", "demo"],
+    ["demo", "gate", "README.md"],
+    ["demo", "demo"],
+    ["demo", "init"],
+    ["demo", "meetings", "add", "meeting.json"],
+    ["demo", "tasks", "add", "--from", "seg_1", "A task"],
+])
+def test_refuses_demo_and_gate(clone, capsys, args):
+    _, root = clone
+    assert "run echtpy gate demo" in user_error(capsys, *args)
+    assert not (root / "demo-app").exists()
+
+
+@pytest.mark.parametrize("case", ["empty", "stale"])
+def test_refuses_a_demo_app_that_is_not_the_bundle(clone, capsys, case):
+    _, root = clone
+    if case == "empty":
+        (root / "demo-app").mkdir()
+    else:
+        assert run(capsys, "demo")[0] == 0
+        git(root / "demo-app", "reset", "-q", "--hard", "HEAD~1")
+    store = root / "demo" / ".echtpy"
+    before = {p: p.read_bytes() for p in store.rglob("*") if p.is_file()}
+    err = user_error(capsys, "demo", "ingest", "--json")
+    assert "demo-app" in err and "delete it" in err
+    assert {p: p.read_bytes() for p in store.rglob("*") if p.is_file()} == before

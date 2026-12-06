@@ -51,7 +51,8 @@ def parser() -> argparse.ArgumentParser:
     # No option prefix that anyone types, so REMAINDER also takes options that come first
     # ("demo --log x ingest"), and the inner parse can refuse them.
     d = sub.add_parser("demo", prefix_chars="+", add_help=False,
-                       help="run an echtpy command against the committed demo (default: why error)")
+                       help="run an echtpy command other than gate, init or add against the committed demo "
+                            "(default: why error)")
     d.add_argument("rest", nargs=argparse.REMAINDER, metavar="COMMAND ...", help="the echtpy command to run")
     g = sub.add_parser("gate", help="fail when files hold secrets or private data")
     g.add_argument("paths", nargs="+", type=Path, metavar="PATH", help="files or directories to scan")
@@ -122,7 +123,13 @@ def run(args: argparse.Namespace) -> None:
     if args.command == "demo":
         outer = args
         args = parser().parse_args(outer.rest or ["why", "error"])
-        if args.command == "demo" or any(getattr(a, o) for a in (outer, args) for o in GLOBAL_OPTIONS):
+        # Refused before anything is unpacked. Gate takes paths, not a project, so under demo it would
+        # fall through every branch below and exit 0 unscanned; the others would write into the demo.
+        if (args.command in ("demo", "gate", "init")
+                or "add" in (getattr(args, "meetings_command", None), getattr(args, "tasks_command", None))):
+            raise SystemExit("echtpy: demo does not run demo, gate, init, meetings add or tasks add; "
+                             "to scan the demo, run echtpy gate demo")
+        if any(getattr(a, o) for a in (outer, args) for o in GLOBAL_OPTIONS):
             raise SystemExit("echtpy: demo sets every path itself; leave out --repo, --store, --log, "
                              "--transcripts and --recorded-root")
         demo_dir = demo.directory(Path.cwd())
