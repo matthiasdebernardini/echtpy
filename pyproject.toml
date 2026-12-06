@@ -3,6 +3,8 @@ name = "echtpy"
 version = "0.1.0"
 description = "A local memory for building apps with Claude Code: transcripts, git and app errors as Parquet tables and one Relate graph."
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "duckdb>=2.0,<3",
     "relate-db==1.5.0",
