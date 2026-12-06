@@ -903,6 +903,82 @@ def test_a_redaction_behind_a_queue_handler_is_kept_redacted(app, python, mode):
     assert kept(app, "message") == [("token <redacted>",)]
 
 
+QUEUED_REPLACEMENT = '''\
+import logging
+import queue
+import sys
+from logging import handlers
+
+
+class Sink(logging.Handler):
+    def emit(self, record):
+        print("sink:", record.getMessage())
+
+
+def redact(record):
+    # The copy carries the message the QueueHandler left, the very same string.
+    r = logging.makeLogRecord(record.__dict__)
+    r.msg, r.args = "token <redacted>", ()
+    return r
+
+
+log = logging.getLogger("app")
+log.propagate = False
+log.addHandler(handlers.QueueHandler(queue.Queue()))
+handler = Sink() if sys.argv[1] == "sink" else logging.StreamHandler(sys.stdout)
+handler.addFilter(redact)
+log.addHandler(handler)
+log.warning("token %s", "s3cret")
+'''
+
+
+@pytest.mark.parametrize("python", PYTHONS)
+@pytest.mark.parametrize("mode", ["sink", "stream"])
+def test_a_replacement_behind_a_queue_handler_is_kept_redacted(app, python, mode):
+    # Only Python 3.12 and later let a filter return a record to put in place of the one it got.
+    new = subprocess.run([python, "-c", "import sys; print(sys.version_info >= (3, 12))"], capture_output=True,
+                         text=True).stdout.strip()
+    if new != "True":
+        pytest.skip(f"{python} is older than 3.12")
+    out = case_unchanged(app, QUEUED_REPLACEMENT, mode, python=python)
+    assert out.stdout == ("sink: " if mode == "sink" else "") + "token <redacted>\n"
+    assert kept(app, "message") == [("token <redacted>",)]
+
+
+INSPECTING_FILTER = '''\
+import logging
+import sys
+
+
+class Sink(logging.Handler):
+    # Prints the message itself and never runs a Formatter after the filter.
+    def emit(self, record):
+        print("sink:", record.getMessage())
+
+
+def redact(record):
+    # Formatting the record to look at it leaves the unredacted text in record.message.
+    if "s3cret" in logging.Formatter().format(record):
+        record.msg, record.args = "token %s", ("<redacted>",)
+    return True
+
+
+log = logging.getLogger("app")
+log.propagate = False
+sink = Sink()
+sink.addFilter(redact)
+log.addHandler(sink)
+log.warning("token %s", "s3cret")
+'''
+
+
+@pytest.mark.parametrize("python", PYTHONS)
+def test_a_filter_that_formats_the_record_before_redacting_it_is_kept_redacted(app, python):
+    out = case_unchanged(app, INSPECTING_FILTER, python=python)
+    assert out.stdout == "sink: token <redacted>\n"
+    assert kept(app, "message") == [("token <redacted>",)]
+
+
 THREADS = '''\
 import logging
 import threading

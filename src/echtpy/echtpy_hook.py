@@ -103,9 +103,10 @@ def _log(handler, record, r, before):
     # A record a library made is kept too; it names no repo line. The seq is taken before git runs.
     seq, rel, (sha, dirty), m = next(_seq), _rel(r.pathname), _version(), r.__dict__.get("message")
     e = r.exc_info[1] if isinstance(r.exc_info, tuple) and len(r.exc_info) == 3 else None
-    # The message this handler's formatter wrote, not one a QueueHandler left earlier: building it again would run each argument's __str__ twice.
+    # The message this handler's formatter wrote: building it again would run each argument's __str__ twice. Not one a
+    # QueueHandler left earlier, nor one written before a filter replaced msg or args (a filter that formats to inspect).
     _append("logs.jsonl", {"id": "log_" + os.urandom(8).hex(), "ts": datetime.datetime.fromtimestamp(r.created, datetime.timezone.utc).isoformat(timespec="milliseconds"),
-             "level": r.levelname, "logger": r.name, "message": m if isinstance(m, str) and m is not before else _app("<log message formatting failed>", r.getMessage),
+             "level": r.levelname, "logger": r.name, "message": m if isinstance(m, str) and m is not before[0] and r.msg is before[1] and r.args is before[2] else _app("<log message formatting failed>", r.getMessage),
              "exc": f"{type(e).__name__}: {_app('<exception str() failed>', str, e)}" if isinstance(e, BaseException) else None,
              "file": rel, "line": rel and r.lineno, "function": rel and r.funcName, "text": rel and (linecache.getline(r.pathname, r.lineno).strip() or None),
              "sha": None if rel and _changed(rel) else sha, "dirty": dirty, "launch": LAUNCH, "pid": os.getpid(), "seq": seq})
@@ -115,7 +116,7 @@ def _log(handler, record, r, before):
 # global. What _log cannot reach by then, it does not keep.
 def _handle(self, record, previous=logging.Handler.handle, local=_local, keep=_log, or_=_or, LogRecord=logging.LogRecord):
     if getattr(local, "busy", False): return False
-    before, emitted = record.__dict__.get("message"), previous(self, record)
+    before, emitted = tuple(map(record.__dict__.get, ("message", "msg", "args"))), previous(self, record)
     # Python 3.12 returns the record a filter put in its place: that one is what the handler emitted.
     if emitted: or_(None, keep, self, record, emitted if isinstance(emitted, LogRecord) else record, before)
     return emitted
