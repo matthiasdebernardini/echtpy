@@ -46,19 +46,30 @@ def project(demo: Path) -> Project:
 
 
 def _is_bundle(app: Path, bundle: Path) -> bool:
-    """Whether app is its own git repo with HEAD at the bundle's HEAD and no commit the bundle lacks.
+    """Whether app is its own full (non-shallow) git repo with HEAD at the bundle's HEAD, every
+    bundle commit reachable, and no commit the bundle lacks.
 
-    An empty or non-git directory would make git walk up to the echtpy clone around it; an older clone
-    would answer from older history. Ingest reads every ref, so a commit on any other branch inside app
-    would go into the committed tables."""
+    An empty or non-git directory would make git walk up to the echtpy clone around it; an older or
+    shallow clone would answer from incomplete history. Ingest reads every ref, so a commit on any
+    other branch inside app would go into the committed tables."""
     # -C, not cwd=: a plain file at app is refused by git instead of raising here.
     top = subprocess.run(["git", "-C", str(app), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if top.returncode != 0 or Path(top.stdout.strip()) != app.resolve():
         return False
+    shallow = subprocess.run(["git", "-C", str(app), "rev-parse", "--is-shallow-repository"],
+                             capture_output=True, text=True)
+    if shallow.returncode != 0 or shallow.stdout.strip() != "false":
+        return False
     head = subprocess.run(["git", "-C", str(app), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     heads = subprocess.run(["git", "bundle", "list-heads", str(bundle)], capture_output=True, text=True).stdout
-    if f"{head} HEAD" not in heads.splitlines():
+    lines = heads.splitlines()
+    if f"{head} HEAD" not in lines:
         return False
-    extra = subprocess.run(["git", "-C", str(app), "rev-list", "--all", "--not",
-                            *(line.split()[0] for line in heads.splitlines())], capture_output=True, text=True)
+    shas = [line.split()[0] for line in lines if line.split()]
+    for sha in shas:
+        if subprocess.run(["git", "-C", str(app), "cat-file", "-e", f"{sha}^{{commit}}"],
+                          capture_output=True).returncode != 0:
+            return False
+    extra = subprocess.run(["git", "-C", str(app), "rev-list", "--all", "--not", *shas],
+                           capture_output=True, text=True)
     return extra.returncode == 0 and extra.stdout.strip() == ""

@@ -16,8 +16,8 @@ inside JSON strings; an escaped surrogate pair decodes as one character. Every n
 part of its whole path below the scan root, since demo/Users/alice is a home path although no one
 name is.
 
-A finding never carries what it found in full: a secret is shown as its first 6 characters and its
-length, an exact secret only as the name of its variable, a private word only as its length. An
+A finding never carries what it found in full: a secret is shown as its kind and its length, never
+a character of it, an exact secret only as the name of its variable, a private word only as its length. An
 exact secret is the value of a variable named with --secret-env: any 20 characters in a row of it
 count, so a key printed with its ends cut off is found too. Home
 paths and emails are shown, because the reader needs them to fix the source, but with any secret or

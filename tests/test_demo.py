@@ -129,7 +129,7 @@ def test_refuses_demo_and_gate(clone, capsys, args):
     assert not (root / "demo-app").exists()
 
 
-@pytest.mark.parametrize("case", ["empty", "stale", "broken-link", "side-branch"])
+@pytest.mark.parametrize("case", ["empty", "stale", "broken-link", "side-branch", "shallow"])
 def test_refuses_a_demo_app_that_is_not_the_bundle(clone, capsys, case):
     _, root = clone
     app = root / "demo-app"
@@ -137,6 +137,10 @@ def test_refuses_a_demo_app_that_is_not_the_bundle(clone, capsys, case):
         app.mkdir()
     elif case == "broken-link":
         app.symlink_to(root / "gone")
+    elif case == "shallow":
+        full = root / "full-app"
+        git(root, "clone", "-q", str(root / "demo" / "app.bundle"), str(full))
+        git(root, "clone", "-q", "--depth", "1", f"file://{full}", str(app))
     else:
         assert run(capsys, "demo")[0] == 0
         if case == "stale":

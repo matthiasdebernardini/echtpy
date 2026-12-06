@@ -198,18 +198,38 @@ class Worker:
                 pass  # it has ended; the read below finds out why
             # A second past the engine's own timeout, which answers in time whenever it can.
             deadline = time.monotonic() + TIMEOUT_S + 1
+            next_rss = time.monotonic() + POLL_S
             kind = value = None
+            fd = self.proc.stdout.fileno()
+            buf, need = bytearray(), None
             while kind is None:
-                left = deadline - time.monotonic()
-                if io_select.select([self.proc.stdout], [], [], max(0, min(POLL_S, left)))[0]:
-                    try:
-                        kind, value = pickle.load(self.proc.stdout)
-                    except (EOFError, pickle.UnpicklingError):
-                        kind = "died"
-                elif left <= 0:
+                now = time.monotonic()
+                left = deadline - now
+                if left <= 0:
                     kind = "late"
-                elif _rss(self.proc.pid) > self.memory:
-                    kind = "memory"
+                    break
+                if now >= next_rss:
+                    next_rss = now + POLL_S
+                    if _rss(self.proc.pid) > self.memory:
+                        kind = "memory"
+                        break
+                if io_select.select([fd], [], [], max(0, min(POLL_S, left)))[0]:
+                    want = (8 - len(buf)) if need is None else min(65536, need - len(buf))
+                    chunk = os.read(fd, want)
+                    if not chunk:
+                        kind = "died"
+                    else:
+                        buf += chunk
+                        if need is None and len(buf) == 8:
+                            need = int.from_bytes(buf, "big")
+                            buf.clear()
+                            if need > self.memory:
+                                kind = "memory"
+                        if kind is None and need is not None and len(buf) == need:
+                            try:
+                                kind, value = pickle.loads(bytes(buf))
+                            except (EOFError, pickle.UnpicklingError, ValueError):
+                                kind = "died"
         except BaseException:
             # Stopped before its reply was read: end the process so no later query reads that reply.
             self.proc.kill()

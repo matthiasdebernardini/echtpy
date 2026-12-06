@@ -39,7 +39,8 @@ def test_no_tracked_file_points_at_private_paths():
         if not name or name in MAY_NAME_PRIVATE or not path.is_file():
             continue
         data = path.read_bytes()
-        if b"\0" in data:  # a binary file
+        if b"\0" in data:  # binary file: scan raw bytes directly instead of skipping
+            found += [f"{name}: binary holds {p}" for p in PRIVATE if p.encode() in data]
             continue
         text = data.decode("utf-8", errors="replace")
         found += [f"{name}:{n}: {p}" for n, line in enumerate(text.splitlines(), 1)

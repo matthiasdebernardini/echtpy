@@ -123,8 +123,12 @@ def test_a_truth_value_must_stand_alone():
 
 def test_a_count_is_not_part_of_a_larger_number():
     wrong = [str(n) for n in range(1000) if n != 4]
-    for text in ["There are 4,000 files.", "It is 4%.", "It is 4.5 files."]:
+    for text in ["There are 4,000 files.", "It is 4%.", "It is 4.5 files.", "It is \u22124.", "4\u20135 files",
+                 "4\u20146 files"]:
         assert not evaluate.grade(text, ["4"], wrong), text
+    for text in ["There are 2,123 files.", "There are 1\u202f123 files."]:
+        assert not evaluate.grade(text, ["123"], []), text
+    assert evaluate.grade("Values: 2, 123.", ["123"], [])
     for text in ["The answer is 4.", "4, and no more", "There are 4 files."]:
         assert evaluate.grade(text, ["4"], wrong), text
 

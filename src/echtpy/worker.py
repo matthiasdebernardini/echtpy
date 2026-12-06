@@ -10,6 +10,7 @@ are pickles over stdin and a private copy of stdout, which nothing else in the p
 import json
 import os
 import pickle
+import struct
 import sys
 
 import duckdb
@@ -71,6 +72,7 @@ def main() -> None:
                 data = pickle.dumps(("ok", json.loads(json.dumps(reply[1], default=ask._value, ensure_ascii=False))))
             else:
                 data = pickle.dumps((reply[0], RuntimeError(f"{type(reply[1]).__name__}: {reply[1]}")))
+        out.write(struct.pack("!Q", len(data)))
         out.write(data)
         out.flush()
         if reply[0] == "fatal":
