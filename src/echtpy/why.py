@@ -137,7 +137,7 @@ SELECT r.session_id, f.run_id, r.prompt_index AS "index", count(*) AS n,
   FROM file_touches f
   JOIN agent_runs r ON r.run_id = f.run_id
   JOIN sessions s ON s.session_id = r.session_id
-  WHERE f.rel_path = $path AND f.kind IN ('edit', 'write')
+  WHERE f.rel_path = $path AND f.kind IN ('edit', 'write') AND f.success IS NOT FALSE
   GROUP BY r.session_id, f.run_id, r.prompt_index"""
 
 COMMIT_FACTS_SQL = f"""\

@@ -415,3 +415,55 @@ def test_a_read_from_a_sibling_that_is_not_a_checkout_does_not_keep_the_session(
     assert query(readers, "SELECT session_id FROM sessions ORDER BY 1") == [(R2,), (R3,), (R4,)]
     assert query(readers, f"SELECT rel_path, kind FROM file_touches WHERE session_id = '{R2}'") == [("lib.py", "edit")]
     assert query(readers, f"SELECT rel_path, kind FROM file_touches WHERE session_id = '{R3}'") == [("lib.py", "read")]
+
+
+F1 = "66666666-0000-4000-8000-000000000001"  # above the repo: its only touch of it is a denied edit
+F2 = "66666666-0000-4000-8000-000000000002"  # inside the repo: one failed edit
+
+
+@pytest.fixture
+def failed(tmp_path, monkeypatch, capsys):
+    """A failed edit-tool call: no evidence that a session outside worked on the repo, and no edit."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
+    root = tmp_path / "parent"
+    app = root / "app"
+    app.mkdir(parents=True)
+    fixture._git(app, "init", "-q", "-b", "main")
+    top = os.path.realpath(root)
+    cc = tmp_path / "claude" / "projects"
+    fixture._commit(app, {"x.py": X_V1}, "start", datetime(2026, 12, 6, 13, 0, 0))
+
+    f1 = Transcript(F1, cwd=top, start=datetime(2026, 12, 6, 14, 0, 0))
+    f1.prompt("private client work, unrelated")
+    f1.tool("Edit", {"file_path": "app/x.py", "old_string": "    return 1\n", "new_string": "    return 2\n"},
+            "Permission denied", is_error=True)
+    f1.tool("Edit", {"file_path": "other/secret.py", "old_string": "a", "new_string": "b"}, "ok",
+            tool_use_result=edit_result("other/secret.py"))
+    f1.write(cc, folder=transcripts.folder_name(top))
+
+    f2 = Transcript(F2, cwd=os.path.realpath(app), start=datetime(2026, 12, 6, 15, 0, 0))
+    f2.prompt("add a line to x.py")
+    f2.tool("Edit", {"file_path": f"{os.path.realpath(app)}/x.py", "old_string": "nope", "new_string": X_LINE},
+            "String to replace not found in file.", is_error=True)
+    f2.write(cc)
+
+    # Written after the commits, so the line is uncommitted and why lists the runs that edited x.py.
+    (app / "x.py").write_text(X_V1 + X_LINE + "\n")
+    args = ["--repo", str(app), "--store", str(tmp_path / "store"), "--log", str(tmp_path / "log"),
+            "--transcripts", str(cc)]
+    cli.main([*args, "ingest", "--json"])
+    ingested = json.loads(capsys.readouterr().out)
+    return {"args": args, "ingested": ingested}
+
+
+@pytest.mark.parametrize("engine", [[], ["--sql"]])
+def test_a_failed_edit_is_no_evidence_and_no_edit(failed, capsys, engine):
+    assert query(failed, "SELECT session_id FROM sessions") == [(F2,)]
+    assert query(failed, f"SELECT count(*) FROM tool_calls WHERE session_id = '{F1}'") == [(0,)]
+    assert query(failed, f"SELECT count(*) FROM file_touches WHERE session_id = '{F1}'") == [(0,)]
+    assert "EDITED" not in failed["ingested"]["relationships"]
+    cli.main([*failed["args"], "why", "x.py:3", *engine, "--json"])
+    out = capsys.readouterr().out
+    a = json.loads(out)
+    assert a["line"]["commit"] is None and a["edits"] == []
+    assert "private client work" not in out

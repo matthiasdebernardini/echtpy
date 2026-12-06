@@ -161,6 +161,18 @@ def _strings(d: dict, keys: tuple[str, ...]) -> None:
             raise TypeError(k)
 
 
+# The field of each content block type that the loader joins or looks up.
+BLOCK_STRINGS = {"text": "text", "thinking": "thinking", "redacted_thinking": "thinking", "tool_use": "name"}
+
+
+def _block(b: dict) -> None:
+    """Raise TypeError when a field the loader joins or looks up is present and not a string (null too)."""
+    t = b.get("type")
+    k = BLOCK_STRINGS.get(t) if isinstance(t, str) else None
+    if k and k in b and not isinstance(b[k], str):
+        raise TypeError(k)
+
+
 def check(r: dict) -> None:
     """Raise KeyError, ValueError, TypeError or AttributeError when a record lacks a field the
     loader needs or holds one of the wrong type, so it is skipped before any of it is kept."""
@@ -178,6 +190,11 @@ def check(r: dict) -> None:
     for b in content if isinstance(content, list) else ():
         if not isinstance(b, dict):
             continue
+        _block(b)
+        if b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+            for i in b["content"]:
+                if isinstance(i, dict):
+                    _block(i)
         if b.get("type") == "tool_use" and not (isinstance(b["id"], str) and isinstance(b.get("input") or {}, dict)):
             raise TypeError("tool_use")
         if b.get("type") == "tool_result" and not isinstance(b["tool_use_id"], str):
@@ -793,12 +810,13 @@ class Session:
         A session whose cwd never entered the repo or a checkout of it worked from somewhere
         else (above it, beside it in a sibling that is not a checkout, or anywhere), where it
         may have worked on any project: only a
-        change to the repo is evidence, an edit-tool write to one of its files or a commit of
-        it printed by its own git commit. Reading a file of the repo, or naming it, is not."""
+        change to the repo is evidence, a successful edit-tool write to one of its files or a commit
+        of it printed by its own git commit. Reading a file of the repo, or naming it, is not."""
         index = self.paths.index
         if origin in index.worktrees() or self.paths.checkout(origin, self.proven) is not None:
             return True
-        if any(t["rel_path"] is not None and (entered or t["kind"] != "read") for t in rows["file_touches"]):
+        if any(t["success"] is True and t["rel_path"] is not None and (entered or t["kind"] != "read")
+               for t in rows["file_touches"]):
             return True
         return any(index.has_commit(h) for c in rows["tool_calls"] for h in c["commit_hashes"] or ())
 

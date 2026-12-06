@@ -54,13 +54,14 @@ STEPS = [
     ("""SELECT run_id AS rid, rel_path AS path, count(*) AS n,
                epoch_ms(min(started_at)) AS first_ms, epoch_ms(max(started_at)) AS last_ms,
                list(tool_call_id ORDER BY started_at, tool_call_id) AS tool_calls
-        FROM file_touches WHERE rel_path IS NOT NULL AND kind = 'read' GROUP BY ALL""",
+        FROM file_touches WHERE rel_path IS NOT NULL AND kind = 'read' AND success IS NOT FALSE GROUP BY ALL""",
      """UNWIND $rows AS r MATCH (u:Run {id: r.rid}), (f:File {path: r.path})
         CREATE (u)-[:READ {n: r.n, first_ms: r.first_ms, last_ms: r.last_ms, tool_calls: r.tool_calls}]->(f)"""),
     ("""SELECT run_id AS rid, rel_path AS path, count(*) AS n,
                epoch_ms(min(started_at)) AS first_ms, epoch_ms(max(started_at)) AS last_ms,
                list(tool_call_id ORDER BY started_at, tool_call_id) AS tool_calls
-        FROM file_touches WHERE rel_path IS NOT NULL AND kind IN ('edit', 'write') GROUP BY ALL""",
+        FROM file_touches WHERE rel_path IS NOT NULL AND kind IN ('edit', 'write') AND success IS NOT FALSE
+        GROUP BY ALL""",
      """UNWIND $rows AS r MATCH (u:Run {id: r.rid}), (f:File {path: r.path})
         CREATE (u)-[:EDITED {n: r.n, first_ms: r.first_ms, last_ms: r.last_ms, tool_calls: r.tool_calls}]->(f)"""),
     ("SELECT hash, file AS path, status FROM commit_files",

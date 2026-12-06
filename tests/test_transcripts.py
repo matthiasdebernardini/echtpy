@@ -350,6 +350,34 @@ def test_malformed_records_are_skipped_and_counted(repo, cc, tmp_path, capsys):
     assert err == "echtpy: skipped 5 malformed line(s) in 2 transcript file(s)\n"
 
 
+def test_malformed_blocks_are_skipped(repo, cc, tmp_path, capsys):
+    t = Transcript(sid(1), ROOT)
+    good = t.prompt("a good prompt")
+    t.assistant([text_block("fine")])
+    tid = t.tool("Read", {"file_path": f"{ROOT}/app.py"}, "x", tool_use_result=read_result(f"{ROOT}/app.py"))
+    t.assistant([tool_use_block("toolu_bad_result", "Read", {"file_path": f"{ROOT}/src/total.py"})])
+    # Each of these would crash the join of texts or the tool name lookup: the record is skipped instead.
+    t.assistant([{"type": "text", "text": 123}])
+    t.assistant([{"type": "text", "text": None}])
+    t.assistant([{"type": "thinking", "thinking": 5, "signature": "s"}])
+    t.prompt([{"type": "text", "text": 7}])
+    t.tool_result("toolu_bad_result", [{"type": "text", "text": None}],
+                  tool_use_result=read_result(f"{ROOT}/src/total.py"))
+    t.assistant([{"type": "tool_use", "id": "toolu_x", "name": ["Agent"], "input": {}}])
+    t.write(cc)
+    capsys.readouterr()
+    con = load(repo, cc, tmp_path)
+
+    assert rows(con, "SELECT run_id, prompt FROM agent_runs") == [(good, "a good prompt")]
+    assert rows(con, "SELECT id, has_result FROM tool_calls ORDER BY started_at") == [
+        (tid, True), ("toolu_bad_result", False)]
+    # Only the three good assistant messages: "fine", the Read call, and the Read call left without a result.
+    assert rows(con, "SELECT count(*) FROM agent_traces") == [(3,)]
+    assert rows(con, "SELECT count(*) FROM agent_traces WHERE claude_response = 'fine'") == [(1,)]
+    assert rows(con, "SELECT count(*) FROM agent_traces WHERE claude_response LIKE '%123%'") == [(0,)]
+    assert capsys.readouterr().err == "echtpy: skipped 6 malformed line(s) in 1 transcript file(s)\n"
+
+
 def test_rel_path_mapping(repo, cc, tmp_path):
     t = Transcript(sid(1), ROOT)
     t.prompt("touch files")
