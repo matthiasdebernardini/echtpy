@@ -13,7 +13,7 @@ import pytest
 
 import fixture
 from cc_records import Transcript, bash_result, edit_result, read_result
-from echtpy import cli, project, transcripts
+from echtpy import cli, project, schema, transcripts
 
 P1 = "22222222-0000-4000-8000-000000000001"  # edits app/x.py, commits it with cd app; also commits into other
 P2 = "22222222-0000-4000-8000-000000000002"  # names the app in a prompt, edits its own notes
@@ -539,3 +539,9 @@ def test_a_failed_edit_is_no_evidence_and_no_edit(failed, capsys, engine):
     a = json.loads(out)
     assert a["line"]["commit"] is None and a["edits"] == []
     assert "private client work" not in out
+
+
+def test_a_failed_edit_is_no_edit_in_file_choices(failed):
+    # echtpy ask reads this view, so it must agree with the links: the call is there, the edit is not.
+    assert query(failed, f"SELECT rel_path, read, edited, written, touches FROM ({schema.FILE_CHOICES_SQL})") == [
+        ("x.py", False, False, False, 1)]

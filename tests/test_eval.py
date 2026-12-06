@@ -121,6 +121,14 @@ def test_a_truth_value_must_stand_alone():
         assert evaluate.stands_alone(value, text), (value, text)
 
 
+def test_a_count_is_not_part_of_a_larger_number():
+    wrong = [str(n) for n in range(1000) if n != 4]
+    for text in ["There are 4,000 files.", "It is 4%.", "It is 4.5 files."]:
+        assert not evaluate.grade(text, ["4"], wrong), text
+    for text in ["The answer is 4.", "4, and no more", "There are 4 files."]:
+        assert evaluate.grade(text, ["4"], wrong), text
+
+
 def test_grading(fx):
     c2, c4 = fx.commits["C2"], fx.commits["C4"]
     assert evaluate.grade(f"It was {c2}.", [c2], [])

@@ -48,7 +48,7 @@ ERRORS = [
 ]
 
 
-def write_tables(tables_dir, extra_sessions=()):
+def write_tables(tables_dir, extra_sessions=(), failed_touches=()):
     tables_dir.mkdir(parents=True)
     con = duckdb.connect()
     for t in schema.TABLE_NAMES:
@@ -61,6 +61,9 @@ def write_tables(tables_dir, extra_sessions=()):
                        VALUES (?, ?, ?, ?, ?, ?)""", RUNS)
     con.executemany("""INSERT INTO file_touches (tool_call_id, file_path, rel_path, kind, run_id, started_at)
                        VALUES (?, ?, ?, ?, ?, ?)""", TOUCHES)
+    if failed_touches:
+        con.executemany("""INSERT INTO file_touches (tool_call_id, file_path, rel_path, kind, run_id, started_at,
+                           success) VALUES (?, ?, ?, ?, ?, ?, false)""", failed_touches)
     con.executemany("""INSERT INTO commits (hash, short, committed_at, subject)
                        VALUES (?, left(?, 7), ?, ?)""", [(h, h, at, s) for h, at, s in COMMITS])
     con.executemany("INSERT INTO commit_files (hash, file, status) VALUES (?, ?, ?)", COMMIT_FILES)
@@ -147,6 +150,16 @@ def test_read_and_edited_aggregate(built):
     # The touch outside the repo makes neither a relationship nor a node.
     assert query(out, "MATCH (:Run {id: 'run-a2'})-[:READ]->(f) RETURN count(f) AS c") == [{"c": 0}]
     assert query(out, "MATCH (f:File) WHERE f.path CONTAINS 'notes' RETURN count(f) AS c") == [{"c": 0}]
+
+
+def test_failed_read_makes_no_read(tmp_path):
+    # A read call that failed saw nothing, so like a failed edit it makes no link.
+    write_tables(tmp_path / "tables", failed_touches=[
+        ("tc-7", "/w/app/money.py", "app/money.py", "read", "run-b1", "2026-12-07 09:03:00")])
+    links.build(tmp_path / "tables", tmp_path / "links.rl")
+    assert query(tmp_path / "links.rl", """MATCH (:Run {id: 'run-b1'})-[e:READ]->(f:File)
+                                           RETURN f.path AS p, e.tool_calls AS t""") == [
+        {"p": "app/invoice.py", "t": ["tc-6"]}]
 
 
 def test_commit_relationships(built):

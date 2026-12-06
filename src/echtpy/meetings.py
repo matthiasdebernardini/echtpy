@@ -132,14 +132,21 @@ def add(project: Project, path: Path) -> tuple[dict, Path]:
     out = folder / f"{meeting['id']}.json"
     # Segment ids are positions, so a re-add that changes or drops the text of a turn a task was
     # made from would point that task at other words. Speaker and times may change.
+    cited: dict[str, list[str]] = {}
+    for t in read_tasks(project)[0]:
+        cited.setdefault(t["segment_id"], []).append(t["task_id"])
     try:
         old = read(out) if out.is_file() else None
-    except (OSError, *BAD):
-        old = None  # unreadable: no task can resolve into it, so there is nothing to protect
+    except (OSError, *BAD) as e:
+        # Its turns are unknown, so a task citing any segment of this meeting could be moved to
+        # other words; the prefix check above means such a segment id is this meeting's alone.
+        own = f"seg_{meeting['id'][:PREFIX]}"
+        ids = sorted(i for s, ts in cited.items() if s.rpartition("_")[0] == own for i in ts)
+        if ids:
+            raise SystemExit(f"echtpy: cannot read the kept {out} ({e}), and {', '.join(ids)} were made from "
+                             "its sentences; fix or remove that file first; not added")
+        old = None
     if old:
-        cited: dict[str, list[str]] = {}
-        for t in read_tasks(project)[0]:
-            cited.setdefault(t["segment_id"], []).append(t["task_id"])
         new = {t["idx"]: t["text"] for t in meeting["turns"]}
         changed = [segment_id(old["id"], t["idx"]) for t in old["turns"]
                    if segment_id(old["id"], t["idx"]) in cited and new.get(t["idx"]) != t["text"]]

@@ -183,6 +183,28 @@ def test_re_adding_a_meeting_cannot_change_a_cited_sentence(fx, capsys):
     ok(fx, capsys, "meetings", "add", str(write_meeting(fx, {**MEETING, "segments": moved})))
 
 
+@pytest.mark.parametrize("spoil", [
+    lambda text: text[:-5],                                            # not JSON any more
+    lambda text: text.replace('"start": 70.0', '"start": 1e300'),     # an offset today's reader refuses
+])
+def test_a_kept_meeting_that_cannot_be_read_is_not_overwritten_under_a_task(fx, capsys, spoil):
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    stored = fx.log / "meetings" / f"{MEETING_ID}.json"
+    stored.write_text(spoil(stored.read_text()))
+    before = stored.read_bytes()
+    # With no task made from it there is nothing to protect.
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    stored.write_bytes(before)
+    task_id = f"task_{'0' * 8}"
+    (fx.log / "tasks.jsonl").write_text(json.dumps(
+        {"id": task_id, "ts": "2026-12-01T22:00:00+00:00", "title": "t", "segment_id": f"{PREFIX}_4"}) + "\n")
+    first = {"text": "Hi.", "start": 0, "end": 0.5, "speaker": 1}
+    err = user_error(fx, capsys, "meetings", "add",
+                     str(write_meeting(fx, {**MEETING, "segments": [first, *MEETING["segments"]]})))
+    assert str(stored) in err and task_id in err
+    assert stored.read_bytes() == before
+
+
 def test_tasks_add_and_its_refusal(fx, capsys):
     ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
     task_id = ok(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_1", "fix the export button").strip()
@@ -357,10 +379,14 @@ def test_add_then_show_needs_no_ingest(fx, capsys):
     listed = ok(fx, capsys, "meetings", "--json")
     shown = ok(fx, capsys, "meetings", "show", MEETING_ID, "--json")
     assert ok(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_1", "x").startswith("task_")
-    # The kept file and the store it is ingested into give the same answer.
+    # The kept file and the tables it is ingested into give the same answer.
     ok(fx, capsys, "ingest")
-    assert ok(fx, capsys, "meetings", "--json") == listed
-    assert ok(fx, capsys, "meetings", "show", MEETING_ID, "--json") == shown
+    assert [{"id": i, "title": t, "started_at": s.isoformat(), "turns": n} for i, t, s, n in rows(
+        fx, "SELECT meeting_id, title, started_at, turns FROM meetings ORDER BY started_at, meeting_id")] \
+        == json.loads(listed)["meetings"]
+    cols = ["segment_id", "idx", "speaker", "start_s", "end_s", "text"]
+    assert [dict(zip(cols, r)) for r in rows(fx, f"SELECT {', '.join(cols)} FROM segments ORDER BY idx")] \
+        == json.loads(shown)["turns"]
     # A meeting added after an ingest is not hidden by the older store.
     later = {**MEETING, "id": "rev-2026-12-08", "datetime": "2026-12-08T15:00:00-06:00"}
     ok(fx, capsys, "meetings", "add", str(write_meeting(fx, later, "later.json")))

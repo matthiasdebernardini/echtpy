@@ -227,11 +227,13 @@ def ddl(table: str) -> str:
     return f"CREATE TABLE {table} ({cols}, PRIMARY KEY ({pk}))"
 
 
-# One row per run and file, over the views of file_touches and tool_calls.
+# One row per run and file, over the views of file_touches and tool_calls. A call that failed
+# counts as a touch but read or changed nothing, by the same rule as the READ and EDITED links.
 FILE_CHOICES_SQL = """
 SELECT f.run_id, f.rel_path,
-  bool_or(f.kind = 'read') AS read, bool_or(f.kind = 'edit') AS edited,
-  bool_or(f.kind = 'write') AS written, count(*) AS touches,
+  bool_or(f.kind = 'read' AND f.success IS NOT FALSE) AS read,
+  bool_or(f.kind = 'edit' AND f.success IS NOT FALSE) AS edited,
+  bool_or(f.kind = 'write' AND f.success IS NOT FALSE) AS written, count(*) AS touches,
   min(t.iteration) AS first_iteration
 FROM file_touches f JOIN tool_calls t ON t.id = f.tool_call_id
 GROUP BY ALL

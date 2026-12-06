@@ -81,9 +81,9 @@ def appears(value: str, text: str) -> bool:
 
 
 def stands_alone(value: str, text: str) -> bool:
-    """value stands in text with nothing glued to it: not "4" in "-4" or "1.4", nor a path
-    inside a longer path. A full stop that ends a sentence still parts it."""
-    return re.search(rf"(?<![\w./-]){re.escape(value)}(?![\w/-]|\.\w)", text, re.IGNORECASE) is not None
+    """value stands in text with nothing glued to it: not "4" in "-4", "1.4", "4.5", "4,000" or
+    "4%", nor a path inside a longer path. A full stop or comma that ends a clause still parts it."""
+    return re.search(rf"(?<![\w./-]){re.escape(value)}(?![\w/%-]|\.\w|,\d)", text, re.IGNORECASE) is not None
 
 
 def grade(answer: str | None, truth: list[str], wrong: list[str]) -> bool:
