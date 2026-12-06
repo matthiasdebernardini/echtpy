@@ -383,30 +383,57 @@ def grade(repo: Path, record: Path, state: Path, transcripts: Path | None, resul
 OUTCOMES = ("kept", "broke", "unclear", "no fix")
 
 
+def _is_probe(v) -> bool:
+    return (isinstance(v, dict) and "exit" in v and isinstance(v.get("timed_out"), bool)
+            and (v["exit"] is None or (isinstance(v["exit"], int) and not isinstance(v["exit"], bool)))
+            and isinstance(v.get("stdout"), str))
+
+
+def _read_grade(path: Path) -> dict:
+    """Parse and check one trial's grade.json: must be an object with valid arm, outcome, model,
+    dry_run, commands/cost types, and consistent probe evidence."""
+    try:
+        g = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        g = None
+    folder_arm = path.parent.name.rsplit("-", 1)[0]
+    cmds = g.get("echtpy_commands") if isinstance(g, dict) else None
+    cost = g.get("cost_usd") if isinstance(g, dict) else None
+    bad = (not isinstance(g, dict) or g.get("arm") not in ARMS or g.get("arm") != folder_arm
+           or g.get("outcome") not in OUTCOMES or not isinstance(g.get("dry_run"), bool)
+           or not isinstance(g.get("model"), str) or not g["model"]
+           or (cmds is not None and (not isinstance(cmds, list) or not all(isinstance(c, str) for c in cmds)))
+           or (cost is not None and (isinstance(cost, bool) or not isinstance(cost, (int, float)))))
+    if not bad:
+        probes = (g.get("today"), g.get("unknown"), g.get("control"))
+        if g["outcome"] != "no fix" or any(p is not None for p in probes):
+            if not all(_is_probe(p) for p in probes):
+                bad = True
+            elif outcome_of(g["today"], g["control"], unknown_outcome(g["unknown"])) != g["outcome"]:
+                bad = True
+    if bad:
+        fail(f"{path} is not a grade: the folder holds a broken trial")
+    return g
+
+
 def summarise(folder: Path) -> dict:
     """The model, whether it was a dry run, and one row per arm; refuses a folder that mixes runs."""
-    grades = []
-    for path in sorted(folder.glob("*-*/grade.json")):
-        try:
-            grades.append((path, json.loads(path.read_text(encoding="utf-8"))))
-        except (OSError, ValueError):
-            fail(f"{path} is not a grade: the folder holds a broken trial")
+    grades = [(path, _read_grade(path)) for path in sorted(folder.glob("*-*/grade.json"))]
     if not grades:
         return {}
-    dry = {bool(g.get("dry_run")) for _, g in grades}
+    dry = {g["dry_run"] for _, g in grades}
     if len(dry) > 1:
         fail(f"{folder} mixes dry-run and real grades: one folder is one run")
-    models = {g.get("model") for _, g in grades}
+    models = {g["model"] for _, g in grades}
     if len(models) > 1:
         fail(f"{folder} holds grades of more than one model ({', '.join(sorted(map(str, models)))}): one folder is one run")
     arms = {}
-    for path, g in grades:
-        arm = g.get("arm") or path.parent.name.rsplit("-", 1)[0]
+    for _, g in grades:
+        arm = g["arm"]
         row = arms.setdefault(arm, {"trials": 0, **{o: 0 for o in OUTCOMES}, "used echtpy": 0, "asked why": 0,
-                                   "costs": []})
+                                    "costs": []})
         row["trials"] += 1
-        if g.get("outcome") in OUTCOMES:
-            row[g["outcome"]] += 1
+        row[g["outcome"]] += 1
         row["used echtpy"] += bool(g.get("echtpy_commands"))
         row["asked why"] += any(ECHTPY_WHY.search(c) for c in g.get("echtpy_commands") or [])
         if isinstance(g.get("cost_usd"), (int, float)):
@@ -420,14 +447,9 @@ def summarise(folder: Path) -> dict:
 def check_folder(folder: Path, model: str) -> None:
     """Before a paid run puts trials into a folder: stop if it holds another model's trials or a dry run's."""
     for path in sorted(folder.glob("*-*/grade.json")):
-        try:
-            g = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            g = None
-        if not isinstance(g, dict):  # cut off mid-write, or JSON that is not an object
-            fail(f"{path} is not a grade: the folder holds a broken trial")
-        if g.get("dry_run") or g.get("model") != model:
-            held = "a dry run" if g.get("dry_run") else g.get("model")
+        g = _read_grade(path)
+        if g["dry_run"] or g["model"] != model:
+            held = "a dry run" if g["dry_run"] else g["model"]
             fail(f"{folder} holds trials of {held}, not of {model}: one folder is one model, set RESULTS to another")
 
 

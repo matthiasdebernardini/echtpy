@@ -115,9 +115,9 @@ if [ "$NO_GRADE" != 0 ]; then
   exit 1
 fi
 if [ "$DRY" = 0 ]; then
-  # A grader cut off while writing leaves a grade.json the gate passes as text: each must parse and be
-  # a real grade of this model before an old trial goes.
-  if ! python3 demo/record/compare.py check "$STAGE" "$MODEL"; then
+  # A grader cut off while writing leaves a grade.json the gate passes as text: each must parse and
+  # summarise as a complete grade of this model before an old trial goes.
+  if ! python3 demo/record/compare.py check "$STAGE" "$MODEL" || ! python3 demo/record/compare.py report "$STAGE" >/dev/null; then
     echo "compare.sh: a new trial's grade is broken; $RESULTS was not changed; the new trials are in $STAGE" >&2
     exit 1
   fi
@@ -125,7 +125,7 @@ if [ "$DRY" = 0 ]; then
     echo "compare.sh: the new trials did not pass the gate; $RESULTS was not changed; the new trials are in $STAGE" >&2
     exit 1
   fi
-  # The old trials move aside and are deleted only once the new ones are in.
+  # The old trials move aside and are deleted only once the new ones are in, gated and reported.
   OLD="$(cd "$(mktemp -d "${RESULTS%/}.old.XXXXXX")" && pwd -P)"
   trap 'echo "compare.sh: the swap broke off; $RESULTS may hold part of each set; the old trials are in $OLD and the new ones in $STAGE" >&2' EXIT
   mkdir -p "$RESULTS"
@@ -141,13 +141,18 @@ if [ "$DRY" = 0 ]; then
 fi
 mv "$STAGE"/* "$RESULTS"/
 trap - EXIT
-rm -rf "${OLD:-}" "$STAGE"
+rmdir "$STAGE"
 # The kept arms are published with the new ones, and may have been edited since they were gated.
+# The old trials stay aside until the whole folder passes the gate and reports cleanly.
 if [ "$DRY" = 0 ] && ! uv run echtpy gate "$RESULTS"; then
-  echo "compare.sh: $RESULTS did not pass the gate after the swap; it must not be published as it is" >&2
+  echo "compare.sh: $RESULTS did not pass the gate after the swap; it must not be published as it is (the old trials are in $OLD)" >&2
   exit 1
 fi
-python3 demo/record/compare.py report "$RESULTS"
+if ! python3 demo/record/compare.py report "$RESULTS"; then
+  [ -n "${OLD:-}" ] && echo "compare.sh: reporting $RESULTS failed after the swap (the old trials are in $OLD)" >&2
+  exit 1
+fi
+[ -n "${OLD:-}" ] && rm -rf "$OLD"
 if [ "$DRY" = 1 ]; then
   echo "Dry run: grades and diffs in $RESULTS; nothing was written to demo/"
 fi

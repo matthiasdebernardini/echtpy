@@ -345,9 +345,22 @@ def test_grade_reads_echtpy_commands_from_the_trials_transcripts_and_the_result(
     assert got["agent_error"] is True and got["cost_usd"] is None and got["echtpy_commands"] == []
 
 
+def _probes(outcome: str) -> dict:
+    ok = {"exit": 0, "timed_out": False, "stdout": ""}
+    fail = {"exit": 1, "timed_out": False, "stdout": ""}
+    if outcome == "kept":
+        return {"today": ok, "control": ok, "unknown": fail}
+    if outcome == "broke":
+        return {"today": ok, "control": ok, "unknown": {"exit": 0, "timed_out": False, "stdout": "Probe QQQ 12.35\n"}}
+    if outcome == "unclear":
+        return {"today": ok, "control": fail, "unknown": fail}
+    return {"today": fail, "control": ok, "unknown": fail}
+
+
 def write_grade(folder: Path, name: str, **fields) -> None:
     (folder / name).mkdir(parents=True)
-    (folder / name / "grade.json").write_text(json.dumps({"model": "m", "dry_run": False} | fields))
+    outcome = fields.get("outcome", "kept")
+    (folder / name / "grade.json").write_text(json.dumps({"model": "m", "dry_run": False, **_probes(outcome)} | fields))
 
 
 def test_report_counts_each_arm_in_text_and_json(tmp_path, capsys):
@@ -423,13 +436,26 @@ def test_check_stops_a_run_into_a_folder_of_another_model_or_a_dry_run(tmp_path)
     assert "holds trials of a dry run" in str(stop.value)
 
 
-@pytest.mark.parametrize("text", ["", '{"model": "m"', "[]"], ids=["empty", "cut off", "not an object"])
+@pytest.mark.parametrize("text", [
+    "", '{"model": "m"', "[]", '{"model": "m", "dry_run": false}',
+    '{"model": "m", "dry_run": false, "arm": "git", "outcome": "kept"}',
+    '{"model": "m", "dry_run": false, "arm": "told", "outcome": "bogus"}',
+    '{"model": "m", "dry_run": false, "arm": "told", "outcome": "kept"}',
+    json.dumps({"model": "m", "dry_run": False, "arm": "told", "outcome": "no fix", **_probes("kept")}),
+    json.dumps({"model": "m", "dry_run": False, "arm": "told", "outcome": "kept",
+                "today": {"timed_out": False, "stdout": ""}, "control": {"exit": 0, "timed_out": False, "stdout": ""},
+                "unknown": {"exit": 1, "timed_out": False, "stdout": ""}}),
+    json.dumps({"model": "m", "dry_run": False, "arm": "told", "outcome": "kept", **_probes("kept"),
+                "echtpy_commands": [123]}),
+], ids=["empty", "cut off", "not an object", "missing fields", "wrong arm", "bad outcome",
+        "kept without probes", "no fix contradicting probes", "probe missing exit", "bad echtpy_commands"])
 def test_check_stops_on_a_grade_that_is_not_one(tmp_path, text):
     (tmp_path / "told-1").mkdir()
     (tmp_path / "told-1" / "grade.json").write_text(text, encoding="utf-8")
-    with pytest.raises(SystemExit) as stop:
-        compare.main(["check", str(tmp_path), "m"])
-    assert "is not a grade" in str(stop.value)
+    for cmd in (["check", str(tmp_path), "m"], ["report", str(tmp_path)]):
+        with pytest.raises(SystemExit) as stop:
+            compare.main(cmd)
+        assert "is not a grade" in str(stop.value)
 
 
 @pytest.mark.parametrize("folder, counts", [
@@ -495,17 +521,17 @@ exit 0
 FAKE_UV = '#!/bin/sh\n[ "$3" = gate ] && ! grep -rq PRIVATE "$4"\n'
 
 
-def run_compare(tmp_path: Path, *args: str, grade: str = "", kept: str = "broke",
+def run_compare(tmp_path: Path, *args: str, grade: str = "", kept_text: str = "ok",
                 **env) -> tuple[Path, subprocess.CompletedProcess]:
-    """compare.sh in a scratch repo whose demo/compare holds a published told-1 and git-1 (whose outcome is
-    KEPT), with the fakes first on PATH."""
+    """compare.sh in a scratch repo whose demo/compare holds a published told-1 and git-1 (whose final_text
+    is KEPT_TEXT), with the fakes first on PATH."""
     repo = tmp_path / "repo"
     (repo / "demo" / "record").mkdir(parents=True)
     git(tmp_path, "init", "-q", str(repo))
     for name in ("compare.sh", "compare.py", "compare-prompt.txt", "trial.sh"):
         shutil.copy(RECORD / name, repo / "demo" / "record" / name)
     write_grade(repo / "demo" / "compare", "told-1", arm="told", outcome="kept")
-    write_grade(repo / "demo" / "compare", "git-1", arm="git", outcome=kept)
+    write_grade(repo / "demo" / "compare", "git-1", arm="git", outcome="broke", final_text=kept_text)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name, text in (("docker", FAKE_DOCKER), ("uv", FAKE_UV)) + tuple(env.pop("extra_bin", {}).items()):
@@ -518,7 +544,7 @@ def run_compare(tmp_path: Path, *args: str, grade: str = "", kept: str = "broke"
     return repo, run
 
 
-NEW_GRADE = json.dumps({"model": "m", "dry_run": False, "arm": "told", "outcome": "broke"})
+NEW_GRADE = json.dumps({"model": "m", "dry_run": False, "arm": "told", "outcome": "broke", **_probes("broke")})
 
 
 @pytest.mark.parametrize("trials", ["0", "x", "1x", "01"])
@@ -529,13 +555,16 @@ def test_compare_refuses_trials_that_are_not_a_whole_number_of_at_least_one(tmp_
 
 
 def test_new_trials_that_fail_the_gate_leave_the_published_trials(tmp_path):
-    repo, run = run_compare(tmp_path, "1", "m", grade=NEW_GRADE.replace("broke", "PRIVATE"))
+    private_grade = json.dumps({"model": "m", "dry_run": False, "arm": "told", "outcome": "broke",
+                                **_probes("broke"), "final_text": "PRIVATE"})
+    repo, run = run_compare(tmp_path, "1", "m", grade=private_grade)
     assert run.returncode == 1
     assert "the new trials did not pass the gate" in run.stderr
     assert json.loads((repo / "demo" / "compare" / "told-1" / "grade.json").read_text())["outcome"] == "kept"
 
 
-@pytest.mark.parametrize("grade", ["", '{"model": "m", "dry_', "[]", '{"arm": "told"}'])
+@pytest.mark.parametrize("grade", ["", '{"model": "m", "dry_', "[]", '{"arm": "told"}',
+                                   '{"model": "m", "dry_run": false}'])
 def test_a_broken_grade_is_caught_before_the_published_trials_go(tmp_path, grade):
     """A grader cut off while writing leaves a grade.json the gate passes as text: it must stop the run."""
     repo, run = run_compare(tmp_path, "1", "m", grade=grade)
@@ -547,12 +576,14 @@ def test_a_broken_grade_is_caught_before_the_published_trials_go(tmp_path, grade
 
 def test_a_kept_arm_that_fails_the_gate_stops_the_run_after_the_swap(tmp_path):
     """A partial run gates its own trials before the swap, and the whole folder after it: a kept arm
-    edited by hand is published too."""
-    repo, run = run_compare(tmp_path, "1", "m", grade=NEW_GRADE, kept="PRIVATE")
+    edited by hand is published too. The old trials stay aside until the final gate passes."""
+    repo, run = run_compare(tmp_path, "1", "m", grade=NEW_GRADE, kept_text="PRIVATE")
     published = repo / "demo" / "compare"
     assert run.returncode == 1
     assert "did not pass the gate after the swap" in run.stderr
     assert json.loads((published / "told-1" / "grade.json").read_text())["outcome"] == "broke"
+    old = re.search(r"the old trials are in ([^)\s]+)", run.stderr).group(1)
+    assert json.loads((Path(old) / "told-1" / "grade.json").read_text())["outcome"] == "kept"
 
 
 def test_a_swap_that_breaks_off_keeps_the_old_trials_and_says_where(tmp_path):
