@@ -286,6 +286,30 @@ def test_private_word(demo, tmp_path):
     assert [f.shown for f in report.findings] == ["10 characters"]
 
 
+@pytest.mark.parametrize("levels", [1, 2])
+def test_private_word_with_escaped_surrogate_pair(tmp_path, levels):
+    # json.dumps writes the emoji as a surrogate pair, two \u escapes: they are one character.
+    word = "Zoë\U0001F600"
+    words = tmp_path / "words.txt"
+    words.write_text(word + "\n", encoding="utf-8")
+    text = json.dumps({"m": f"met {word}"})
+    if levels == 2:
+        text = json.dumps(text)
+    assert "ud83d" in text and "ude00" in text
+    published = tmp_path / "out"
+    published.mkdir()
+    (published / "log.jsonl").write_text(text + "\n")
+    report = scan(published, words=words)
+    assert [(f.rule, f.shown) for f in report.findings] == [("private-word", "4 characters")]
+    escaped = gate.Scanner([], [], words).marked(text)[0][0]
+    assert "<private word, 4 characters>" in escaped
+    assert "ud83d" not in escaped
+    # A lone high surrogate has no pair to join: it decodes alone, as before.
+    lone = "\\ud83d x"
+    variants, found = gate.Scanner([], [], words).marked(lone)
+    assert (variants[-1], found) == ("\ud83d x", [])
+
+
 def test_unknown_binary_is_unscannable(demo):
     b = demo / "image.bin"
     b.write_bytes(bytes([0xFF, 0xFE, 0x00, 0x01, 0x80]))

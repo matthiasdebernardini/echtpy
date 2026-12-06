@@ -12,8 +12,9 @@ gate cannot vouch for it; data holding a NUL byte counts as binary, so UTF-16 te
 rather than misread, and a .bundle file that does not start with a git bundle header is
 unscannable, since git would follow it elsewhere. Text is checked as written and again after each
 pass of JSON string unescaping, until a pass changes nothing, since transcript lines hold JSON
-inside JSON strings. Every name is checked as part of its whole path below the scan root, since
-demo/Users/alice is a home path although no one name is.
+inside JSON strings; an escaped surrogate pair decodes as one character. Every name is checked as
+part of its whole path below the scan root, since demo/Users/alice is a home path although no one
+name is.
 
 A finding never carries what it found in full: a secret is shown as its first 6 characters and its
 length, an exact secret only as the name of its variable, a private word only as its length. An
@@ -40,6 +41,7 @@ so its tail can show as an email.
 import bisect
 import errno
 import fnmatch
+import json
 import os
 import re
 import shutil
@@ -90,8 +92,9 @@ EMAIL = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@(?:[A-Za-z0-9\-]+\
 ALWAYS_ALLOWED_EMAILS = ["noreply@anthropic.com", "*@echtpy.invalid", "*@example.invalid",
                          "*@example.com", "*@example.org"]
 
-JSON_ESCAPE = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])')
-JSON_SIMPLE = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+# json.dumps writes a character outside the BMP as two \u escapes, a surrogate pair: the two are one
+# escape, so they decode to one character and a private word holding an emoji is still found.
+JSON_ESCAPE = re.compile(r'\\(u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|["\\/bfnrt])')
 BUNDLE_HEADERS = (b"# v2 git bundle\n", b"# v3 git bundle\n")
 MIN_EXACT = 16
 EXACT_PART = 20  # Claude Code keeps the last 20 characters of a key as its id.
@@ -149,7 +152,7 @@ def unescaped(s: str) -> list[str]:
     Each pass that changes the text makes it shorter, so the loop ends."""
     out = [s]
     while True:
-        nxt = JSON_ESCAPE.sub(lambda m: chr(int(m[1][1:], 16)) if m[1][0] == "u" else JSON_SIMPLE[m[1]], out[-1])
+        nxt = JSON_ESCAPE.sub(lambda m: json.loads(f'"{m[0]}"'), out[-1])
         if nxt == out[-1]:
             return out
         out.append(nxt)
