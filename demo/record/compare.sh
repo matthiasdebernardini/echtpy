@@ -7,10 +7,11 @@
 # configuration), and the grade (no network).
 # A results folder holds one model's trials: RESULTS (default demo/compare) gets each trial's
 # grade.json and fix.diff in <arm>-<n>/. A run replaces only the arms it runs, and only when every
-# trial produced a grade and the new trials pass the privacy gate. Each trial is written to a
-# temporary stage first. If any trial has no grade, or the gate fails, RESULTS is left as it was and
-# the stage's path is printed. The other arms' trials stay, so one arm can be added to an earlier run
-# of the same model. Then the report over RESULTS.
+# trial produced a grade that reads as one of this model and the new trials pass the privacy gate.
+# Each trial is written to a temporary stage beside RESULTS first. If any trial has no grade, a grade
+# is broken, or the gate fails, RESULTS is left as it was and the stage's path is printed. The other
+# arms' trials stay, so one arm can be added to an earlier run of the same model. After the swap the
+# whole of RESULTS is gated again, then the report over RESULTS.
 #
 # usage: demo/record/compare.sh [TRIALS] [MODEL]      (defaults: 10, claude-opus-5-5)
 #   ARMS=told demo/record/compare.sh 10                                       the told arm, into demo/compare
@@ -70,8 +71,9 @@ else
 fi
 
 docker build -q -f demo/record/Dockerfile -t echtpy-record .
-# The new trials gather here and reach RESULTS only once all of them are graded and gated.
-STAGE="$(mktemp -d)"
+# The new trials gather here and reach RESULTS only once all of them are graded and gated. Beside
+# RESULTS, not in /tmp, so the swap is a rename on one filesystem rather than a copy.
+STAGE="$(cd "$(mktemp -d "${RESULTS%/}.new.XXXXXX")" && pwd -P)"
 NO_GRADE=0
 for n in $(seq 1 "$TRIALS"); do
   for arm in $ARMS; do
@@ -113,23 +115,38 @@ if [ "$NO_GRADE" != 0 ]; then
   exit 1
 fi
 if [ "$DRY" = 0 ]; then
-  # Only the new trials need the gate: the arms kept from earlier runs passed it when they were published.
-  if ! uv run echtpy gate "$STAGE"; then
-    echo "compare.sh: the new trials did not pass the gate; $RESULTS was not changed; they are in $STAGE" >&2
+  # A grader cut off while writing leaves a grade.json the gate passes as text: each must parse and be
+  # a real grade of this model before an old trial goes.
+  if ! python3 demo/record/compare.py check "$STAGE" "$MODEL"; then
+    echo "compare.sh: a new trial's grade is broken; $RESULTS was not changed; the new trials are in $STAGE" >&2
     exit 1
   fi
+  if ! uv run echtpy gate "$STAGE"; then
+    echo "compare.sh: the new trials did not pass the gate; $RESULTS was not changed; the new trials are in $STAGE" >&2
+    exit 1
+  fi
+  # The old trials move aside and are deleted only once the new ones are in.
+  OLD="$(cd "$(mktemp -d "${RESULTS%/}.old.XXXXXX")" && pwd -P)"
+  trap 'echo "compare.sh: the swap broke off; $RESULTS may hold part of each set; the old trials are in $OLD and the new ones in $STAGE" >&2' EXIT
+  mkdir -p "$RESULTS"
   # Only the trial folders of the arms this run made, <arm>-<digits>: the other arms' stay.
   for arm in $ARMS; do
     for old in "$RESULTS/$arm"-*; do
       case "${old##*/"$arm"-}" in
         '' | *[!0-9]*) continue ;;
       esac
-      rm -rf "$old"
+      mv "$old" "$OLD"/
     done
   done
-  mkdir -p "$RESULTS"
 fi
 mv "$STAGE"/* "$RESULTS"/
+trap - EXIT
+rm -rf "${OLD:-}" "$STAGE"
+# The kept arms are published with the new ones, and may have been edited since they were gated.
+if [ "$DRY" = 0 ] && ! uv run echtpy gate "$RESULTS"; then
+  echo "compare.sh: $RESULTS did not pass the gate after the swap; it must not be published as it is" >&2
+  exit 1
+fi
 python3 demo/record/compare.py report "$RESULTS"
 if [ "$DRY" = 1 ]; then
   echo "Dry run: grades and diffs in $RESULTS; nothing was written to demo/"

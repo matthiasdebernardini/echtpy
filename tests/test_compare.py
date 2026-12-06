@@ -473,3 +473,96 @@ def test_a_failed_run_leaves_the_published_trials(tmp_path, fails):
         assert "was not changed" in run.stderr
         stage = re.search(r"the graded trials are in (\S+)", run.stderr).group(1)
         assert Path(stage).is_dir()
+
+
+# A docker that builds nothing and calls no model: the grade container writes FAKE_GRADE as the trial's
+# grade.json. A uv whose gate fails on any file that holds PRIVATE.
+FAKE_DOCKER = """#!/bin/sh
+[ "$1" = build ] && exit 0
+for a in "$@"; do case "$a" in *:/trial) trial="${a%:/trial}" ;; esac; done
+case " $* " in *" --network "*) printf '%s' "$FAKE_GRADE" > "$trial/out/grade.json" ;; esac
+exit 0
+"""
+FAKE_UV = '#!/bin/sh\n[ "$3" = gate ] && ! grep -rq PRIVATE "$4"\n'
+
+
+def run_compare(tmp_path: Path, *args: str, grade: str = "", kept: str = "broke",
+                **env) -> tuple[Path, subprocess.CompletedProcess]:
+    """compare.sh in a scratch repo whose demo/compare holds a published told-1 and git-1 (whose outcome is
+    KEPT), with the fakes first on PATH."""
+    repo = tmp_path / "repo"
+    (repo / "demo" / "record").mkdir(parents=True)
+    git(tmp_path, "init", "-q", str(repo))
+    for name in ("compare.sh", "compare.py", "compare-prompt.txt", "trial.sh"):
+        shutil.copy(RECORD / name, repo / "demo" / "record" / name)
+    write_grade(repo / "demo" / "compare", "told-1", arm="told", outcome="kept")
+    write_grade(repo / "demo" / "compare", "git-1", arm="git", outcome=kept)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, text in (("docker", FAKE_DOCKER), ("uv", FAKE_UV)) + tuple(env.pop("extra_bin", {}).items()):
+        (bin_dir / name).write_text(text)
+        (bin_dir / name).chmod(0o755)
+    full = os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "ARMS": "told", "ANTHROPIC_API_KEY": "dummy",
+                         "TMPDIR": str(tmp_path), "FAKE_GRADE": grade} | env
+    full.pop("DRY_RUN", None)
+    run = subprocess.run(["bash", "demo/record/compare.sh", *args], cwd=repo, env=full, capture_output=True, text=True)
+    return repo, run
+
+
+NEW_GRADE = json.dumps({"model": "m", "dry_run": False, "arm": "told", "outcome": "broke"})
+
+
+@pytest.mark.parametrize("trials", ["0", "x", "1x", "01"])
+def test_compare_refuses_trials_that_are_not_a_whole_number_of_at_least_one(tmp_path, trials):
+    _, run = run_compare(tmp_path, trials, "m", grade=NEW_GRADE)
+    assert run.returncode == 2
+    assert "TRIALS must be a whole number of at least 1" in run.stderr
+
+
+def test_new_trials_that_fail_the_gate_leave_the_published_trials(tmp_path):
+    repo, run = run_compare(tmp_path, "1", "m", grade=NEW_GRADE.replace("broke", "PRIVATE"))
+    assert run.returncode == 1
+    assert "the new trials did not pass the gate" in run.stderr
+    assert json.loads((repo / "demo" / "compare" / "told-1" / "grade.json").read_text())["outcome"] == "kept"
+
+
+@pytest.mark.parametrize("grade", ["", '{"model": "m", "dry_', "[]", '{"arm": "told"}'])
+def test_a_broken_grade_is_caught_before_the_published_trials_go(tmp_path, grade):
+    """A grader cut off while writing leaves a grade.json the gate passes as text: it must stop the run."""
+    repo, run = run_compare(tmp_path, "1", "m", grade=grade)
+    assert run.returncode == 1
+    assert json.loads((repo / "demo" / "compare" / "told-1" / "grade.json").read_text())["outcome"] == "kept"
+    stage = re.search(r"the new trials are in (\S+)", run.stderr).group(1)
+    assert (Path(stage) / "told-1" / "grade.json").read_text() == grade
+
+
+def test_a_kept_arm_that_fails_the_gate_stops_the_run_after_the_swap(tmp_path):
+    """A partial run gates its own trials before the swap, and the whole folder after it: a kept arm
+    edited by hand is published too."""
+    repo, run = run_compare(tmp_path, "1", "m", grade=NEW_GRADE, kept="PRIVATE")
+    published = repo / "demo" / "compare"
+    assert run.returncode == 1
+    assert "did not pass the gate after the swap" in run.stderr
+    assert json.loads((published / "told-1" / "grade.json").read_text())["outcome"] == "broke"
+
+
+def test_a_swap_that_breaks_off_keeps_the_old_trials_and_says_where(tmp_path):
+    """The stage sits beside the results folder, so the swap is a rename, and the old trials are
+    moved aside and deleted only once the new ones are in."""
+    # A mv that fails when the new trials move into the results folder, as a full disk would.
+    repo, run = run_compare(tmp_path, "1", "m", grade=NEW_GRADE, extra_bin={
+        "mv": '#!/bin/sh\nfor last; do :; done\n[ "$last" = demo/compare/ ] && exit 1\nexec /bin/mv "$@"\n'})
+    assert run.returncode != 0
+    old = re.search(r"the old trials are in (\S+)", run.stderr).group(1)
+    new = re.search(r"the new ones in (\S+)", run.stderr).group(1)
+    assert json.loads((Path(old) / "told-1" / "grade.json").read_text())["outcome"] == "kept"
+    assert json.loads((Path(new) / "told-1" / "grade.json").read_text())["outcome"] == "broke"
+    assert Path(new).parent == Path(old).parent == (repo / "demo").resolve()
+
+
+def test_a_good_run_swaps_one_arm_and_leaves_nothing_beside_it(tmp_path):
+    repo, run = run_compare(tmp_path, "1", "m", grade=NEW_GRADE)
+    assert run.returncode == 0, run.stderr
+    assert sorted(p.name for p in (repo / "demo").iterdir()) == ["compare", "record"]
+    assert sorted(p.name for p in (repo / "demo" / "compare").iterdir()) == ["git-1", "told-1"]
+    assert json.loads((repo / "demo" / "compare" / "told-1" / "grade.json").read_text())["outcome"] == "broke"
