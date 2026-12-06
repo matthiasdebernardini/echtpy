@@ -2,6 +2,7 @@
 and put the hook for errors and log records in a Python app."""
 import os
 import re
+import shlex
 import subprocess
 from importlib import resources
 from pathlib import Path
@@ -139,17 +140,20 @@ def _claude_import(claude: Path, agents: Path) -> str | None:
 
 def _not_ignored(repo: Path, rels: list[str]) -> list[str]:
     """The folders git does not ignore, asked of git itself, so negations, nested .gitignore files
-    and rule order count as git counts them. The user's own excludes file does not: it is not the team's."""
-    missing = []
-    for rel in rels:
-        done = subprocess.run(["git", "-C", str(repo), "-c", f"core.excludesFile={os.devnull}",
-                               "check-ignore", "-q", "--no-index", "--", rel], capture_output=True)
-        if done.returncode == 1:
-            missing.append(rel)
-        elif done.returncode:
-            said = done.stderr.decode(errors="replace").strip() or f"exit {done.returncode}"
-            raise SystemExit(f"echtpy: git check-ignore failed: {said.splitlines()[-1]}")
-    return missing
+    and rule order count as git counts them. Only rules in .gitignore files count, as they are
+    committed: the user's own excludes file and the clone's .git/info/exclude are not the team's."""
+    done = subprocess.run(["git", "-C", str(repo), "-c", f"core.excludesFile={os.devnull}",
+                           "check-ignore", "-v", "-z", "--stdin", "--no-index"],
+                          input=b"".join(os.fsencode(rel) + b"\0" for rel in rels), capture_output=True)
+    if done.returncode > 1:
+        said = done.stderr.decode(errors="replace").strip() or f"exit {done.returncode}"
+        raise SystemExit(f"echtpy: git check-ignore failed: {said.splitlines()[-1]}")
+    # Four fields a path: the file the rule is in, its line, the rule, the path. Some versions of git
+    # also print a "!" rule that re-includes the path; that one does not ignore it.
+    fields = os.fsdecode(done.stdout).split("\0")
+    ignored = {fields[i + 3] for i in range(0, len(fields) - 3, 4)
+               if Path(fields[i]).name == ".gitignore" and not fields[i + 2].startswith("!")}
+    return [rel for rel in rels if rel not in ignored]
 
 
 def _gitignore(project: Project) -> str | None:
@@ -178,7 +182,8 @@ def _exposed(project: Project) -> list[str]:
     """Warnings for files in the store or log that git would commit: tracked ones, which an ignore
     rule does not drop, and untracked ones a negation such as "!.echtpy/keep" re-includes."""
     rels = _ignored(project)
-    out = subprocess.run(["git", "--literal-pathspecs", "-C", str(project.repo), "ls-files", "-z", "-t", "--cached",
+    out = subprocess.run(["git", "--literal-pathspecs", "-C", str(project.repo), "-c", f"core.excludesFile={os.devnull}",
+                          "ls-files", "-z", "-t", "--cached",
                           "--others", "--exclude-standard", "--", *(rel.rstrip("/") for rel in rels)],
                          check=True, capture_output=True).stdout
     tracked = dict.fromkeys(rels, 0)
@@ -190,7 +195,7 @@ def _exposed(project: Project) -> list[str]:
         for rel in rels:
             if file.startswith(rel):
                 (loose if tag == "?" else tracked)[rel] += 1
-    return ([f"{n} files in {rel} are tracked by git: run git rm -r --cached {rel}"
+    return ([f"{n} files in {rel} are tracked by git: run git rm -r --cached {shlex.quote(rel)}"
              for rel, n in tracked.items() if n]
             + [f"{n} files in {rel} are not ignored by git: a negation in a .gitignore re-includes them"
                for rel, n in loose.items() if n])
@@ -220,6 +225,10 @@ def run(project: Project) -> list[str]:
     the repo; one line per change. A repo with no Python file
     gets no hook and a block that says so, and every run then adds the line LEFT_OUT, a status
     rather than a change. Files in the store or log that git would commit add a warning line each."""
+    # Every file in the repo would sit beside the store's tables and logs, and no ignore rule can split them.
+    for name, path in (("store", project.store), ("log", project.log)):
+        if path == project.repo:
+            raise SystemExit(f"echtpy: the {name} cannot be the repo root {path}; give it a folder of its own")
     # Decided before anything is written, so the hook this run writes cannot count.
     python = is_python(project)
     changes = [_agents_md(project.repo / "AGENTS.md", python),

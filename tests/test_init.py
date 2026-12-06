@@ -359,3 +359,64 @@ def test_claude_md_linked_to_agents_md_gets_no_import(proj, link):
     assert shared.endswith(b"# Rules\nUse tabs.\n")
     assert (proj.repo / link).is_symlink()
     assert init.run(proj) == []
+
+
+def test_tracked_store_with_a_space_gets_a_command_a_shell_reads_as_one_path(proj):
+    proj = Project(**{**vars(proj), "store": proj.repo / "client data"})
+    (proj.repo / "client data").mkdir()
+    (proj.repo / "client data" / "x").write_text("")
+    subprocess.run(["git", "-C", str(proj.repo), "add", "-f", "client data/x"], check=True)
+    assert "1 files in client data/ are tracked by git: run git rm -r --cached 'client data/'" in init.run(proj)
+
+
+def test_custom_store_with_glob_comment_and_space_characters_is_ignored_as_written(proj):
+    proj = Project(**{**vars(proj), "store": proj.repo / "#mem [1]*"})
+    with_block(proj)
+    assert init.run(proj) == ["created .gitignore with .echtpy/, .echtpy-log/, /\\#mem\\ \\[1\\]\\*/"]
+    assert ignored(proj, "#mem [1]*/") == 0
+    # Escaped, so "[1]" and "*" are not a glob that would hide app code.
+    assert ignored(proj, "#mem 1x/") == 1
+    assert init.run(proj) == []
+
+
+def test_rules_in_the_clones_own_exclude_file_do_not_count(proj):
+    # .git/info/exclude is not committed, so a colleague's clone would not ignore the store.
+    (proj.repo / ".git" / "info").mkdir(exist_ok=True)
+    (proj.repo / ".git" / "info" / "exclude").write_bytes(b".echtpy/\n.echtpy-log/\n")
+    with_block(proj)
+    assert init.run(proj) == ["created .gitignore with .echtpy/, .echtpy-log/"]
+    assert init.run(proj) == []
+
+
+@pytest.mark.parametrize("option", ["--store", "--log"])
+def test_store_or_log_at_the_repo_root_is_refused(proj, capsys, option):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--repo", str(proj.repo), option, str(proj.repo), "--transcripts", str(proj.transcripts), "init"])
+    assert e.value.code == 2
+    err = capsys.readouterr().err
+    assert len(err.splitlines()) == 1 and err.startswith("echtpy: ")
+    # Refused before anything is written.
+    assert not agents_md(proj).exists() and not gitignore(proj).exists()
+
+
+def test_file_a_negation_re_includes_is_reported(proj):
+    # ".echtpy/*" ignores the folder for git check-ignore, so no line is added, yet the "!" re-includes a file in it.
+    gitignore(proj).write_bytes(b".echtpy/*\n!.echtpy/keep\n.echtpy-log/\n")
+    (proj.repo / ".echtpy").mkdir()
+    (proj.repo / ".echtpy" / "keep").write_text("")
+    with_block(proj)
+    assert init.run(proj) == ["1 files in .echtpy/ are not ignored by git: a negation in a .gitignore re-includes them"]
+
+
+def test_users_own_excludes_file_does_not_hide_a_re_included_file(proj, tmp_path, monkeypatch):
+    excludes = tmp_path / "excludes"
+    excludes.write_bytes(b"keep\n")
+    config = tmp_path / "gitconfig"
+    config.write_text(f"[core]\n\texcludesFile = {excludes}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    # "!.echtpy/sub/" re-includes the folder, and then no rule of the repo matches sub/keep: only the user's file does.
+    gitignore(proj).write_bytes(b".echtpy/*\n!.echtpy/sub/\n.echtpy-log/\n")
+    (proj.repo / ".echtpy" / "sub").mkdir(parents=True)
+    (proj.repo / ".echtpy" / "sub" / "keep").write_text("")
+    with_block(proj)
+    assert init.run(proj) == ["1 files in .echtpy/ are not ignored by git: a negation in a .gitignore re-includes them"]
