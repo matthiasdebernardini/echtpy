@@ -198,7 +198,7 @@ def build(tmp_path: Path, caught: bool, logged: bool = False) -> App:
     s1 = Transcript(S1, cwd=cwd, start=datetime(2026, 12, 6, 14, 0, 0))
     app.runs["S1"] = s1.prompt(P1)
     out = app.echtpy("init")
-    assert out.splitlines() == ["created CLAUDE.md with the echtpy block",
+    assert out.splitlines() == ["created AGENTS.md with the echtpy block", "created CLAUDE.md importing AGENTS.md",
                                 "created .gitignore with .echtpy/, .echtpy-log/", "created echtpy_hook.py"]
     s1.tool("Bash", {"command": "echtpy init", "description": "Set up echtpy"}, out.strip(),
             tool_use_result=bash_result(out.strip()))
@@ -207,7 +207,7 @@ def build(tmp_path: Path, caught: bool, logged: bool = False) -> App:
         app.edit(s1, "tally/__main__.py", HANDLER)
     app.commit_in(s1, "C2", "set up echtpy and log errors", print_hash=True)
     assert set(app.git("show", "--name-only", "--format=", "HEAD").split()) == {
-        "CLAUDE.md", ".gitignore", "echtpy_hook.py", "tally/__main__.py"}
+        "AGENTS.md", "CLAUDE.md", ".gitignore", "echtpy_hook.py", "tally/__main__.py"}
     s1.assistant([text_block("echtpy is set up and the app logs its errors.")])
     s1.write(app.transcripts)
 

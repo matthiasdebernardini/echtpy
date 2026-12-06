@@ -80,8 +80,8 @@ def _pattern(rel: str) -> str:
 def is_python(project: Project) -> bool:
     """Whether the repo is a Python app, by the files git sees (tracked, or untracked and not
     ignored): it is when it has a .py file or a pyproject.toml, or no file of its own yet (a new
-    project). CLAUDE.md and .gitignore are not its own, since init writes them, and neither are
-    echtpy's store and log, which git ignores only once init has run."""
+    project). AGENTS.md, CLAUDE.md and .gitignore are not its own, since init writes them, and neither
+    are echtpy's store and log, which git ignores only once init has run."""
     repo = project.repo
     try:
         out = subprocess.run(["git", "-C", str(repo), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -91,11 +91,11 @@ def is_python(project: Project) -> bool:
         said = getattr(e, "stderr", b"").decode(errors="replace").strip() or str(e)
         raise SystemExit(f"echtpy: git cannot list the files of {repo}: {said.splitlines()[-1]}") from None
     paths = [p for p in out.decode(errors="surrogateescape").split("\0")
-             if p and p not in ("CLAUDE.md", ".gitignore") and not p.startswith(tuple(_ignored(project)))]
+             if p and p not in ("CLAUDE.md", "AGENTS.md", ".gitignore") and not p.startswith(tuple(_ignored(project)))]
     return not paths or any(p.endswith(".py") or p.rsplit("/", 1)[-1] == "pyproject.toml" for p in paths)
 
 
-def _claude_md(path: Path, python: bool) -> str | None:
+def _agents_md(path: Path, python: bool) -> str | None:
     block_bytes = block(python).encode()
     if not path.exists():
         path.write_bytes(block_bytes + b"\n")
@@ -105,8 +105,8 @@ def _claude_md(path: Path, python: bool) -> str | None:
     old = path.read_bytes()
     start = old.find(START.encode())
     if start == -1:
-        sep = b"" if not old else b"\n" if old.endswith(b"\n") else b"\n\n"
-        path.write_bytes(old + sep + block_bytes + b"\n")
+        # At the top, so the block stays inside the first 16 KiB, all of the file Devin reads.
+        path.write_bytes(block_bytes + b"\n" + (b"\n" if old else b"") + old)
         return f"added the echtpy block to {path.name}"
     end = old.find(END.encode(), start)
     if end == -1:
@@ -116,6 +116,25 @@ def _claude_md(path: Path, python: bool) -> str | None:
         return None
     path.write_bytes(new)
     return f"updated the echtpy block in {path.name}"
+
+
+def _claude_import(claude: Path, agents: Path) -> str | None:
+    """Make CLAUDE.md import AGENTS.md: Claude Code reads AGENTS.md on its own only when there is
+    no CLAUDE.md. An old echtpy block already in CLAUDE.md is left for the owner to delete."""
+    # One file through a symlink, either way round: it already holds the block, and an import
+    # would make it import itself.
+    if claude.exists() and claude.samefile(agents):
+        return None
+    if not claude.exists():
+        claude.write_bytes(b"@AGENTS.md\n")
+        return f"created {claude.name} importing {agents.name}"
+    old = claude.read_bytes()
+    if any(line.rstrip() == b"@AGENTS.md" for line in old.splitlines()):
+        return None
+    # On the line after the last one, which may lack its newline.
+    sep = b"" if not old or old.endswith(b"\n") else b"\n"
+    claude.write_bytes(old + sep + b"@AGENTS.md\n")
+    return f"added @AGENTS.md to {claude.name}"
 
 
 def _not_ignored(repo: Path, rels: list[str]) -> list[str]:
@@ -194,12 +213,16 @@ def _hook(path: Path) -> str | None:
 
 
 def run(project: Project) -> list[str]:
-    """Write the echtpy block into CLAUDE.md, ignore the store and log, and copy the hook
-    to the repo root, where it finds the repo; one line per change. A repo with no Python file
+    """Write the echtpy block into AGENTS.md, which Codex, Antigravity and Devin read, and an
+    @AGENTS.md line into CLAUDE.md, through which Claude Code reads it. Claude Code reads AGENTS.md
+    on its own only when there is no CLAUDE.md, and not in every version, so the import is always
+    written. Then ignore the store and log, and copy the hook to the repo root, where it finds
+    the repo; one line per change. A repo with no Python file
     gets no hook and a block that says so, and every run then adds the line LEFT_OUT, a status
     rather than a change. Files in the store or log that git would commit add a warning line each."""
     # Decided before anything is written, so the hook this run writes cannot count.
     python = is_python(project)
-    changes = [_claude_md(project.repo / "CLAUDE.md", python), _gitignore(project),
+    changes = [_agents_md(project.repo / "AGENTS.md", python),
+               _claude_import(project.repo / "CLAUDE.md", project.repo / "AGENTS.md"), _gitignore(project),
                _hook(project.repo / HOOK) if python else LEFT_OUT] + _exposed(project)
     return [c for c in changes if c]

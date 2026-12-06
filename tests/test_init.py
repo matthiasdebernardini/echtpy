@@ -20,14 +20,24 @@ def proj(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    # The hook is already in place, so the CLAUDE.md and .gitignore cases see only their own changes.
+    # The hook is already in place, so the AGENTS.md, CLAUDE.md and .gitignore cases see only their own changes.
     (repo / "echtpy_hook.py").write_bytes(HOOK)
     return Project(repo=repo, store=repo / ".echtpy", log=repo / ".echtpy-log",
                    transcripts=tmp_path / "claude" / "projects", recorded_root=repo)
 
 
+def agents_md(p: Project) -> Path:
+    return p.repo / "AGENTS.md"
+
+
 def claude_md(p: Project) -> Path:
     return p.repo / "CLAUDE.md"
+
+
+def with_block(p: Project) -> None:
+    """AGENTS.md and CLAUDE.md as init leaves them, so a case sees only its own changes."""
+    agents_md(p).write_bytes((BLOCK + "\n").encode())
+    claude_md(p).write_bytes(b"@AGENTS.md\n")
 
 
 def gitignore(p: Project) -> Path:
@@ -58,10 +68,11 @@ def test_block_is_short_and_names_the_commands():
 
 def test_fresh_repo(proj):
     hook(proj).unlink()
-    assert init.run(proj) == ["created CLAUDE.md with the echtpy block",
+    assert init.run(proj) == ["created AGENTS.md with the echtpy block", "created CLAUDE.md importing AGENTS.md",
                               "created .gitignore with .echtpy/, .echtpy-log/",
                               "created echtpy_hook.py"]
-    assert claude_md(proj).read_bytes() == (BLOCK + "\n").encode()
+    assert agents_md(proj).read_bytes() == (BLOCK + "\n").encode()
+    assert claude_md(proj).read_bytes() == b"@AGENTS.md\n"
     assert gitignore(proj).read_bytes() == b".echtpy/\n.echtpy-log/\n"
     assert hook(proj).read_bytes() == HOOK
     assert init.run(proj) == []
@@ -69,7 +80,7 @@ def test_fresh_repo(proj):
 
 def test_hook_that_differs_is_replaced_and_not_ignored(proj):
     hook(proj).write_bytes(b"# an older hook\n")
-    claude_md(proj).write_bytes((BLOCK + "\n").encode())
+    with_block(proj)
     assert init.run(proj) == ["created .gitignore with .echtpy/, .echtpy-log/",
                               "replaced echtpy_hook.py with the shipped version"]
     assert hook(proj).read_bytes() == HOOK
@@ -84,52 +95,51 @@ def test_hook_is_the_shipped_package_resource():
 
 
 @pytest.mark.parametrize("old", [b"# My app\n\nUse tabs.\n", b"# My app\r\nno final newline"])
-def test_existing_claude_md_is_kept_byte_for_byte(proj, old):
-    claude_md(proj).write_bytes(old)
+def test_existing_agents_md_is_kept_byte_for_byte_after_the_block(proj, old):
+    agents_md(proj).write_bytes(old)
     gitignore(proj).write_bytes(b".echtpy/\n.echtpy-log/\n")
-    assert init.run(proj) == ["added the echtpy block to CLAUDE.md"]
-    new = claude_md(proj).read_bytes()
-    assert new.startswith(old)
-    # One blank line between the old text and the block.
-    sep = b"\n" if old.endswith(b"\n") else b"\n\n"
-    assert new == old + sep + (BLOCK + "\n").encode()
+    assert init.run(proj) == ["added the echtpy block to AGENTS.md", "created CLAUDE.md importing AGENTS.md"]
+    new = agents_md(proj).read_bytes()
+    assert new.endswith(old)
+    # The block first, then one blank line, then the old text as it was.
+    assert new == (BLOCK + "\n\n").encode() + old
     assert init.run(proj) == []
-    assert claude_md(proj).read_bytes() == new
+    assert agents_md(proj).read_bytes() == new
 
 
-def test_empty_claude_md(proj):
-    claude_md(proj).write_bytes(b"")
+def test_empty_agents_md(proj):
+    agents_md(proj).write_bytes(b"")
     gitignore(proj).write_bytes(b".echtpy/\n.echtpy-log/\n")
-    assert init.run(proj) == ["added the echtpy block to CLAUDE.md"]
-    assert claude_md(proj).read_bytes() == (BLOCK + "\n").encode()
+    assert init.run(proj) == ["added the echtpy block to AGENTS.md", "created CLAUDE.md importing AGENTS.md"]
+    assert agents_md(proj).read_bytes() == (BLOCK + "\n").encode()
 
 
 def test_old_block_is_replaced_in_place(proj):
     before = b"# My app\r\n\r\nRules first.\n\n"
     after = b"\n\n## Later notes\nkeep me"
     old_block = b"<!-- echtpy:start -->\nold text\nmore old text\n<!-- echtpy:end -->"
-    claude_md(proj).write_bytes(before + old_block + after)
+    agents_md(proj).write_bytes(before + old_block + after)
     gitignore(proj).write_bytes(b".echtpy/\n.echtpy-log/\n")
-    assert init.run(proj) == ["updated the echtpy block in CLAUDE.md"]
-    assert claude_md(proj).read_bytes() == before + BLOCK.encode() + after
+    assert init.run(proj) == ["updated the echtpy block in AGENTS.md", "created CLAUDE.md importing AGENTS.md"]
+    assert agents_md(proj).read_bytes() == before + BLOCK.encode() + after
     assert init.run(proj) == []
 
 
 def test_start_marker_without_end_is_a_clear_error(proj):
-    claude_md(proj).write_bytes(b"<!-- echtpy:start -->\nhalf a block\n")
+    agents_md(proj).write_bytes(b"<!-- echtpy:start -->\nhalf a block\n")
     with pytest.raises(SystemExit, match="^echtpy: .*no <!-- echtpy:end -->"):
         init.run(proj)
 
 
 def test_gitignore_with_both_lines_is_left_alone(proj):
     gitignore(proj).write_bytes(b"node_modules/\n.echtpy-log/\n.echtpy/\n")
-    assert init.run(proj) == ["created CLAUDE.md with the echtpy block"]
+    assert init.run(proj) == ["created AGENTS.md with the echtpy block", "created CLAUDE.md importing AGENTS.md"]
     assert gitignore(proj).read_bytes() == b"node_modules/\n.echtpy-log/\n.echtpy/\n"
 
 
 def test_gitignore_with_one_line_gets_the_other(proj):
     gitignore(proj).write_bytes(b"node_modules/\n.echtpy/\n")
-    assert init.run(proj) == ["created CLAUDE.md with the echtpy block",
+    assert init.run(proj) == ["created AGENTS.md with the echtpy block", "created CLAUDE.md importing AGENTS.md",
                               "added .echtpy-log/ to .gitignore"]
     assert gitignore(proj).read_bytes() == b"node_modules/\n.echtpy/\n.echtpy-log/\n"
     assert init.run(proj) == []
@@ -137,7 +147,7 @@ def test_gitignore_with_one_line_gets_the_other(proj):
 
 def test_gitignore_without_final_newline(proj):
     gitignore(proj).write_bytes(b"node_modules/")
-    claude_md(proj).write_bytes((BLOCK + "\n").encode())
+    with_block(proj)
     assert init.run(proj) == ["added .echtpy/, .echtpy-log/ to .gitignore"]
     assert gitignore(proj).read_bytes() == b"node_modules/\n.echtpy/\n.echtpy-log/\n"
     assert init.run(proj) == []
@@ -146,7 +156,7 @@ def test_gitignore_without_final_newline(proj):
 def test_gitignore_line_with_leading_spaces_does_not_count(proj):
     # git keeps leading spaces in a pattern, so "  .echtpy/" does not ignore the folder.
     gitignore(proj).write_bytes(b"  .echtpy/  \n.echtpy-log/   \n")
-    claude_md(proj).write_bytes((BLOCK + "\n").encode())
+    with_block(proj)
     assert init.run(proj) == ["added .echtpy/ to .gitignore"]
     assert init.run(proj) == []
 
@@ -154,26 +164,28 @@ def test_gitignore_line_with_leading_spaces_does_not_count(proj):
 @pytest.mark.parametrize("line", [b"/.echtpy/", b".echtpy", b"/.echtpy"])
 def test_gitignore_other_forms_that_ignore_the_store(proj, line):
     gitignore(proj).write_bytes(line + b"\n.echtpy-log/\n")
-    claude_md(proj).write_bytes((BLOCK + "\n").encode())
+    with_block(proj)
     assert init.run(proj) == []
 
 
 def test_files_that_are_not_utf8_are_kept_byte_for_byte(proj):
     latin1 = b"# R\xff\xfe latin1 caf\xe9\r\n"
+    agents_md(proj).write_bytes(latin1)
     claude_md(proj).write_bytes(latin1)
     gitignore(proj).write_bytes(b"caf\xe9/\n")
-    assert init.run(proj) == ["added the echtpy block to CLAUDE.md",
+    assert init.run(proj) == ["added the echtpy block to AGENTS.md", "added @AGENTS.md to CLAUDE.md",
                               "added .echtpy/, .echtpy-log/ to .gitignore"]
-    assert claude_md(proj).read_bytes() == latin1 + b"\n" + (BLOCK + "\n").encode()
+    assert agents_md(proj).read_bytes() == (BLOCK + "\n\n").encode() + latin1
+    assert claude_md(proj).read_bytes() == latin1 + b"@AGENTS.md\n"
     assert gitignore(proj).read_bytes() == b"caf\xe9/\n.echtpy/\n.echtpy-log/\n"
     assert init.run(proj) == []
-    claude_md(proj).write_bytes(latin1 + b"<!-- echtpy:start -->\nold\n<!-- echtpy:end -->\n\xe9")
-    assert init.run(proj) == ["updated the echtpy block in CLAUDE.md"]
-    assert claude_md(proj).read_bytes() == latin1 + BLOCK.encode() + b"\n\xe9"
+    agents_md(proj).write_bytes(latin1 + b"<!-- echtpy:start -->\nold\n<!-- echtpy:end -->\n\xe9")
+    assert init.run(proj) == ["updated the echtpy block in AGENTS.md"]
+    assert agents_md(proj).read_bytes() == latin1 + BLOCK.encode() + b"\n\xe9"
 
 
 def test_start_marker_without_end_exits_2_through_the_command_line(proj, capsys):
-    claude_md(proj).write_bytes(b"<!-- echtpy:start -->\nhalf a block\n")
+    agents_md(proj).write_bytes(b"<!-- echtpy:start -->\nhalf a block\n")
     with pytest.raises(SystemExit) as e:
         cli.main(["--repo", str(proj.repo), "--transcripts", str(proj.transcripts), "init"])
     assert e.value.code == 2
@@ -206,22 +218,22 @@ def test_python_or_empty_repo_gets_the_hook(proj, files):
     for f in files:
         (proj.repo / f).parent.mkdir(parents=True, exist_ok=True)
         (proj.repo / f).write_text("")
-    assert init.run(proj) == ["created CLAUDE.md with the echtpy block",
+    assert init.run(proj) == ["created AGENTS.md with the echtpy block", "created CLAUDE.md importing AGENTS.md",
                               "created .gitignore with .echtpy/, .echtpy-log/",
                               "created echtpy_hook.py"]
-    assert claude_md(proj).read_bytes() == (BLOCK + "\n").encode()
+    assert agents_md(proj).read_bytes() == (BLOCK + "\n").encode()
     assert hook(proj).read_bytes() == HOOK
 
 
 def test_repo_without_python_gets_no_hook_and_says_so_every_run(proj):
     rust(proj)
-    assert init.run(proj) == ["created CLAUDE.md with the echtpy block",
+    assert init.run(proj) == ["created AGENTS.md with the echtpy block", "created CLAUDE.md importing AGENTS.md",
                               "created .gitignore with .echtpy/, .echtpy-log/",
                               init.LEFT_OUT]
     assert init.LEFT_OUT == ("left out echtpy_hook.py: no Python file in this repo "
                              "(run echtpy init again once there is one)")
     assert not hook(proj).exists()
-    assert claude_md(proj).read_bytes() == (RUST_BLOCK + "\n").encode()
+    assert agents_md(proj).read_bytes() == (RUST_BLOCK + "\n").encode()
     assert gitignore(proj).read_bytes() == b".echtpy/\n.echtpy-log/\n"
     assert init.run(proj) == [init.LEFT_OUT]
     assert not hook(proj).exists()
@@ -234,7 +246,7 @@ def test_store_and_log_do_not_count_as_the_projects_files(proj):
         (proj.repo / f).parent.mkdir(parents=True, exist_ok=True)
         (proj.repo / f).write_text("")
     assert "created echtpy_hook.py" in init.run(proj)
-    assert claude_md(proj).read_bytes() == (BLOCK + "\n").encode()
+    assert agents_md(proj).read_bytes() == (BLOCK + "\n").encode()
 
 
 def test_a_directory_git_cannot_list_is_one_clear_error(tmp_path, capsys):
@@ -258,12 +270,12 @@ def test_ignored_python_file_does_not_count(proj):
 
 def test_python_file_added_later_brings_the_hook_and_the_python_block(proj):
     rust(proj)
-    claude_md(proj).write_bytes(b"# My app\n")
+    agents_md(proj).write_bytes(b"# My app\n")
     init.run(proj)
-    assert claude_md(proj).read_bytes() == b"# My app\n\n" + (RUST_BLOCK + "\n").encode()
+    assert agents_md(proj).read_bytes() == (RUST_BLOCK + "\n\n").encode() + b"# My app\n"
     (proj.repo / "app.py").write_text("print('hi')\n")
-    assert init.run(proj) == ["updated the echtpy block in CLAUDE.md", "created echtpy_hook.py"]
-    assert claude_md(proj).read_bytes() == b"# My app\n\n" + (BLOCK + "\n").encode()
+    assert init.run(proj) == ["updated the echtpy block in AGENTS.md", "created echtpy_hook.py"]
+    assert agents_md(proj).read_bytes() == (BLOCK + "\n\n").encode() + b"# My app\n"
     assert hook(proj).read_bytes() == HOOK
     assert init.run(proj) == []
 
@@ -274,7 +286,7 @@ def ignored(p: Project, rel: str) -> int:
 
 def test_gitignore_follows_custom_store_and_log(proj):
     proj = Project(**{**vars(proj), "store": proj.repo / "mem", "log": proj.repo / "sub" / "memlog"})
-    claude_md(proj).write_bytes((BLOCK + "\n").encode())
+    with_block(proj)
     assert init.run(proj) == ["created .gitignore with .echtpy/, .echtpy-log/, /mem/, /sub/memlog/"]
     assert ignored(proj, "mem/") == 0 and ignored(proj, "sub/memlog/") == 0
     # Anchored: the store's name elsewhere in the repo is app code.
@@ -284,7 +296,7 @@ def test_gitignore_follows_custom_store_and_log(proj):
 
 def test_gitignore_negation_is_overridden(proj):
     gitignore(proj).write_bytes(b".echtpy/\n.echtpy-log/\n!.echtpy/\n")
-    claude_md(proj).write_bytes((BLOCK + "\n").encode())
+    with_block(proj)
     assert init.run(proj) == ["added .echtpy/ to .gitignore"]
     assert ignored(proj, ".echtpy/x") == 0
 
@@ -308,3 +320,42 @@ def test_tracked_store_is_reported(proj):
     (proj.repo / ".echtpy" / "x").write_text("")
     subprocess.run(["git", "-C", str(proj.repo), "add", "-f", ".echtpy/x"], check=True)
     assert "1 files in .echtpy/ are tracked by git: run git rm -r --cached .echtpy/" in init.run(proj)
+
+
+def test_agents_md_holds_the_block_and_claude_md_imports_it(proj):
+    # Codex, Antigravity and Devin read AGENTS.md; Claude Code reads it through the import.
+    assert init.run(proj) == ["created AGENTS.md with the echtpy block", "created CLAUDE.md importing AGENTS.md",
+                              "created .gitignore with .echtpy/, .echtpy-log/"]
+    assert agents_md(proj).read_bytes() == (BLOCK + "\n").encode()
+    assert claude_md(proj).read_bytes() == b"@AGENTS.md\n"
+    assert init.run(proj) == []
+
+    claude_md(proj).write_bytes(b"# App\n")
+    assert init.run(proj) == ["added @AGENTS.md to CLAUDE.md"]
+    assert claude_md(proj).read_bytes() == b"# App\n@AGENTS.md\n"
+    assert init.run(proj) == []
+    assert claude_md(proj).read_bytes() == b"# App\n@AGENTS.md\n"
+
+    # Devin reads the first 16,384 bytes of AGENTS.md, so a long file gets the block at its top.
+    old = b"# Rules\n" + b"x" * (20_000 - 9) + b"\n"
+    assert len(old) == 20_000
+    agents_md(proj).write_bytes(old)
+    assert init.run(proj) == ["added the echtpy block to AGENTS.md"]
+    new = agents_md(proj).read_bytes()
+    assert new.find(init.END.encode()) + len(init.END) <= 16_384
+    assert new == (BLOCK + "\n\n").encode() + old
+
+
+@pytest.mark.parametrize("link", ["CLAUDE.md", "AGENTS.md"])
+def test_claude_md_linked_to_agents_md_gets_no_import(proj, link):
+    # A common setup: one file under both names. An import would make it import itself.
+    target = "AGENTS.md" if link == "CLAUDE.md" else "CLAUDE.md"
+    (proj.repo / target).write_bytes(b"# Rules\nUse tabs.\n")
+    (proj.repo / link).symlink_to(target)
+    assert init.run(proj) == ["added the echtpy block to AGENTS.md", "created .gitignore with .echtpy/, .echtpy-log/"]
+    shared = (proj.repo / target).read_bytes()
+    assert shared.startswith(BLOCK.encode())
+    assert b"@AGENTS.md" not in shared.splitlines()
+    assert shared.endswith(b"# Rules\nUse tabs.\n")
+    assert (proj.repo / link).is_symlink()
+    assert init.run(proj) == []

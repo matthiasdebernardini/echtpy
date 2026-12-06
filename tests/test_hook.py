@@ -350,7 +350,7 @@ def test_dirty_tree_blames_only_the_line_that_ran(app, change, line):
 
 @pytest.mark.parametrize("how", ["module", "pythonpath"])
 def test_an_entry_point_in_a_subdirectory_runs_as_the_echtpy_block_says(app, how):
-    # The block in CLAUDE.md is what the coding agent follows, so it must name both ways.
+    # The block in AGENTS.md is what the coding agent follows, so it must name both ways.
     assert "`python -m package.module`" in init.BLOCK and "`PYTHONPATH=.`" in init.BLOCK
     (app / "tools").mkdir()
     (app / "tools" / "__init__.py").write_text("")

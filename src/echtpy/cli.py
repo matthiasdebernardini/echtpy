@@ -47,7 +47,7 @@ def parser() -> argparse.ArgumentParser:
     e.add_argument("--max-usd", type=float, default=10, metavar="N",
                    help="with --live, stop once the estimated dollars spent pass N (default: 10)")
     e.add_argument("--json", action="store_true", help="print the numbers as one JSON object")
-    sub.add_parser("init", help="tell the project's CLAUDE.md where the memory is, and git-ignore it")
+    sub.add_parser("init", help="write the echtpy block into AGENTS.md (imported from CLAUDE.md), and git-ignore the memory")
     # No option prefix that anyone types, so REMAINDER also takes options that come first
     # ("demo --log x ingest"), and the inner parse can refuse them.
     d = sub.add_parser("demo", prefix_chars="+", add_help=False,
