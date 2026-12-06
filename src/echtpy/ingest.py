@@ -63,6 +63,8 @@ def run(project: Project) -> dict:
         seconds[name] = round(now - last, 3)
         last = now
 
+    if project.store == project.repo:
+        raise SystemExit(f"echtpy: the store cannot be the repo root {project.store}; give it a folder of its own")
     project.store.mkdir(parents=True, exist_ok=True)
     # One ingest at a time per store; the lock is on the directory itself, so the store gains no file.
     lock = os.open(project.store, os.O_RDONLY)

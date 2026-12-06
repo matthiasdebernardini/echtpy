@@ -66,10 +66,21 @@ def test_ingest_on_empty_history(repo, capsys):
 
 
 def test_stale_build_is_removed(repo, capsys):
-    stale = repo / ".echtpy" / ".build-999999999"
-    stale.mkdir(parents=True)
+    stale = store.new_build(repo / ".echtpy")
+    unrelated = repo / ".echtpy" / ".build-other"
+    unrelated.mkdir(parents=True)
+    (unrelated / "keep.txt").write_text("keep")
     ingest_json(capsys)
     assert not stale.exists()
+    # Unrelated .build-* directories in a shared custom store are never removed.
+    assert (unrelated / "keep.txt").read_text() == "keep"
+
+
+def test_ingest_refuses_store_at_repo_root(repo, capsys):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--repo", str(repo), "--store", str(repo), "ingest"])
+    assert e.value.code == 2
+    assert "cannot be the repo root" in capsys.readouterr().err
 
 
 def test_help():

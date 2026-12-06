@@ -319,7 +319,12 @@ def test_tracked_store_is_reported(proj):
     (proj.repo / ".echtpy").mkdir()
     (proj.repo / ".echtpy" / "x").write_text("")
     subprocess.run(["git", "-C", str(proj.repo), "add", "-f", ".echtpy/x"], check=True)
-    assert "1 files in .echtpy/ are tracked by git: run git rm -r --cached .echtpy/" in init.run(proj)
+    assert ("1 file in .echtpy/ is tracked by git: run git --literal-pathspecs rm -r --cached -- .echtpy/"
+            in init.run(proj))
+    (proj.repo / ".echtpy" / "y").write_text("")
+    subprocess.run(["git", "-C", str(proj.repo), "add", "-f", ".echtpy/y"], check=True)
+    assert ("2 files in .echtpy/ are tracked by git: run git --literal-pathspecs rm -r --cached -- .echtpy/"
+            in init.run(proj))
 
 
 def test_agents_md_holds_the_block_and_claude_md_imports_it(proj):
@@ -366,7 +371,8 @@ def test_tracked_store_with_a_space_gets_a_command_a_shell_reads_as_one_path(pro
     (proj.repo / "client data").mkdir()
     (proj.repo / "client data" / "x").write_text("")
     subprocess.run(["git", "-C", str(proj.repo), "add", "-f", "client data/x"], check=True)
-    assert "1 files in client data/ are tracked by git: run git rm -r --cached 'client data/'" in init.run(proj)
+    assert ("1 file in client data/ is tracked by git: run git --literal-pathspecs rm -r --cached -- 'client data/'"
+            in init.run(proj))
 
 
 def test_custom_store_with_glob_comment_and_space_characters_is_ignored_as_written(proj):
@@ -405,7 +411,7 @@ def test_file_a_negation_re_includes_is_reported(proj):
     (proj.repo / ".echtpy").mkdir()
     (proj.repo / ".echtpy" / "keep").write_text("")
     with_block(proj)
-    assert init.run(proj) == ["1 files in .echtpy/ are not ignored by git: a negation in a .gitignore re-includes them"]
+    assert init.run(proj) == ["1 file in .echtpy/ is not ignored by git: a negation in a .gitignore re-includes it"]
 
 
 def test_users_own_excludes_file_does_not_hide_a_re_included_file(proj, tmp_path, monkeypatch):
@@ -419,4 +425,26 @@ def test_users_own_excludes_file_does_not_hide_a_re_included_file(proj, tmp_path
     (proj.repo / ".echtpy" / "sub").mkdir(parents=True)
     (proj.repo / ".echtpy" / "sub" / "keep").write_text("")
     with_block(proj)
-    assert init.run(proj) == ["1 files in .echtpy/ are not ignored by git: a negation in a .gitignore re-includes them"]
+    assert init.run(proj) == ["1 file in .echtpy/ is not ignored by git: a negation in a .gitignore re-includes it"]
+
+
+def test_concurrent_init_runs_preserve_both_custom_store_rules(proj):
+    import threading
+
+    a = Project(**{**vars(proj), "store": proj.repo / "store-a"})
+    b = Project(**{**vars(proj), "store": proj.repo / "store-b"})
+    errors = []
+
+    def run_one(p):
+        try:
+            init.run(p)
+        except BaseException as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=run_one, args=(p,)) for p in (a, b)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert errors == []
+    assert ignored(proj, "store-a/") == 0 and ignored(proj, "store-b/") == 0

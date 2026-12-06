@@ -7,6 +7,7 @@ a crash before publish leaves the old store whole.
 import os
 import shlex
 import shutil
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import pyarrow as pa
 from echtpy import schema
 
 BUILD_PREFIX = ".build-"
+BUILD_MARKER = ".echtpy-build"
 
 
 def remove_stale_builds(store: Path) -> None:
@@ -23,13 +25,17 @@ def remove_stale_builds(store: Path) -> None:
     if not store.is_dir():
         return
     for d in store.glob(BUILD_PREFIX + "*"):
-        shutil.rmtree(d, ignore_errors=True)
+        # Only remove directories marked as echtpy builds: a shared custom store may hold other .build-* entries.
+        if d.is_dir() and not d.is_symlink() and (d / BUILD_MARKER).is_file():
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def new_build(store: Path) -> Path:
     """Make an empty build directory for this process, with tables/ inside."""
-    build = store / f"{BUILD_PREFIX}{os.getpid()}"
-    (build / "tables").mkdir(parents=True)
+    store.mkdir(parents=True, exist_ok=True)
+    build = Path(tempfile.mkdtemp(prefix=f"{BUILD_PREFIX}{os.getpid()}-", dir=store))
+    (build / BUILD_MARKER).write_text("echtpy\n", encoding="utf-8")
+    (build / "tables").mkdir()
     return build
 
 

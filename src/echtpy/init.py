@@ -1,5 +1,6 @@
 """echtpy init: tell the project's coding agent where the memory is, keep the memory out of git,
 and put the hook for errors and log records in a Python app."""
+import fcntl
 import os
 import re
 import shlex
@@ -140,8 +141,8 @@ def _claude_import(claude: Path, agents: Path) -> str | None:
 
 def _not_ignored(repo: Path, rels: list[str]) -> list[str]:
     """The folders git does not ignore, asked of git itself, so negations, nested .gitignore files
-    and rule order count as git counts them. Only rules in .gitignore files count, as they are
-    committed: the user's own excludes file and the clone's .git/info/exclude are not the team's."""
+    and rule order count as git counts them. Only rules in .gitignore files count, as they travel
+    with the repo: the user's own excludes file and the clone's .git/info/exclude are not the team's."""
     done = subprocess.run(["git", "-C", str(repo), "-c", f"core.excludesFile={os.devnull}",
                            "check-ignore", "-v", "-z", "--stdin", "--no-index"],
                           input=b"".join(os.fsencode(rel) + b"\0" for rel in rels), capture_output=True)
@@ -195,9 +196,11 @@ def _exposed(project: Project) -> list[str]:
         for rel in rels:
             if file.startswith(rel):
                 (loose if tag == "?" else tracked)[rel] += 1
-    return ([f"{n} files in {rel} are tracked by git: run git rm -r --cached {shlex.quote(rel)}"
+    return ([f"{n} file{'' if n == 1 else 's'} in {rel} {'is' if n == 1 else 'are'} tracked by git: "
+             f"run git --literal-pathspecs rm -r --cached -- {shlex.quote(rel)}"
              for rel, n in tracked.items() if n]
-            + [f"{n} files in {rel} are not ignored by git: a negation in a .gitignore re-includes them"
+            + [f"{n} file{'' if n == 1 else 's'} in {rel} {'is' if n == 1 else 'are'} not ignored by git: "
+               f"a negation in a .gitignore re-includes {'it' if n == 1 else 'them'}"
                for rel, n in loose.items() if n])
 
 
@@ -229,9 +232,17 @@ def run(project: Project) -> list[str]:
     for name, path in (("store", project.store), ("log", project.log)):
         if path == project.repo:
             raise SystemExit(f"echtpy: the {name} cannot be the repo root {path}; give it a folder of its own")
-    # Decided before anything is written, so the hook this run writes cannot count.
-    python = is_python(project)
-    changes = [_agents_md(project.repo / "AGENTS.md", python),
-               _claude_import(project.repo / "CLAUDE.md", project.repo / "AGENTS.md"), _gitignore(project),
-               _hook(project.repo / HOOK) if python else LEFT_OUT] + _exposed(project)
-    return [c for c in changes if c]
+    # Serialize concurrent init runs on the repo directory itself, so two custom-store runs cannot race on .gitignore.
+    lock = os.open(project.repo, os.O_RDONLY) if project.repo.is_dir() else None
+    try:
+        if lock is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        # Decided before anything is written, so the hook this run writes cannot count.
+        python = is_python(project)
+        changes = [_agents_md(project.repo / "AGENTS.md", python),
+                   _claude_import(project.repo / "CLAUDE.md", project.repo / "AGENTS.md"), _gitignore(project),
+                   _hook(project.repo / HOOK) if python else LEFT_OUT] + _exposed(project)
+        return [c for c in changes if c]
+    finally:
+        if lock is not None:
+            os.close(lock)
