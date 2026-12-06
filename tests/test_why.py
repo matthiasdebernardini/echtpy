@@ -1281,3 +1281,34 @@ def test_stale_store_says_run_ingest(fx_logs, capsys, engine):
     with (fx.log / "errors.jsonl").open("a") as f:
         f.write(json.dumps(uncommitted_error(fx, tied, 0, "store.py", 6) | {"ts": "2026-12-09T10:00:00Z"}) + "\n")
     assert tied in user_error(fx, capsys, "error", *engine)
+
+
+def compact(line: str) -> str:
+    """The same record in the compact JSON an app in another language writes."""
+    return json.dumps(json.loads(line), separators=(",", ":"))
+
+
+def test_stale_store_finds_compact_ids(fx_logs, capsys):
+    """An id in errors.jsonl or logs.jsonl written as compact JSON is still found there."""
+    fx, ingest = fx_logs, "run echtpy ingest"
+    late_error, late_log = "err_00000000fa", "log_00000000000000fb"
+    with (fx.log / "errors.jsonl").open("a") as f:
+        f.write(json.dumps(uncommitted_error(fx, late_error, 0, "store.py", 6), separators=(",", ":")) + "\n")
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(compact(log_line(fx, late_log, fx.commits["C5"], None, None, None)) + "\n")
+    assert user_error(fx, capsys, late_error) == (
+        f"echtpy: {late_error} is in errors.jsonl but not in the store; {ingest}\n")
+    assert user_error(fx, capsys, late_log) == (
+        f"echtpy: {late_log} is in logs.jsonl but not in the store; {ingest}\n")
+
+
+def test_newer_logs_recovers_a_compact_record_after_a_cut_off_line(fx_logs, capsys):
+    """The last line of logs.jsonl is a cut-off record with a compact one appended: that one is newer."""
+    fx = fx_logs
+    cut = compact(log_line(fx, "log_00000000000000fc", fx.commits["C5"], None, None, None))[:60]
+    with (fx.log / "logs.jsonl").open("a") as f:
+        f.write(cut + compact(log_line(fx, "log_00000000000000fd", fx.commits["C5"], None, None, None)) + "\n")
+    status, out, err = run(fx, capsys, "log", "--json")
+    assert status == 0 and json.loads(out)["log"]["id"] == fixture.LOG_NO_FILE
+    assert err == ("echtpy: logs.jsonl has records newer than the store; this is the newest stored record. "
+                   "Run echtpy ingest for the newer ones\n")

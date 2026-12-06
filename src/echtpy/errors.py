@@ -135,10 +135,20 @@ def parse(raw: str, lineno: int) -> dict:
 
 
 BAD_LINE = (ValueError, KeyError, TypeError, OverflowError)
-ENTRY_START = '{"id": "err_'  # how the hook starts every line
+# How every line starts: "id" first, with any JSON spacing, so compact JSON from an app in
+# another language is recovered too. Inside a string value the quotes are escaped and never match.
+ID_START = r'\{\s*"id"\s*:\s*"'
+ENTRY_START = re.compile(ID_START + "err_")
 
 
-def read(path, parse, entry_start: str, report: bool = True):
+def last_entry(raw: str, entry_start: re.Pattern) -> str | None:
+    """The entry appended last to a line cut off mid-write, from the last entry start after the
+    line's first character, or None if there is none."""
+    starts = [m.start() for m in entry_start.finditer(raw, 1)]
+    return raw[starts[-1]:] if starts else None
+
+
+def read(path, parse, entry_start: re.Pattern, report: bool = True):
     """Each row of a log the hook appends, in file order. A bad line is skipped, and the count of
     them is reported on stderr once the file is read, unless report is False."""
     skipped = 0
@@ -152,8 +162,11 @@ def read(path, parse, entry_start: str, report: bool = True):
                 skipped += 1
                 # An app killed in mid-write leaves a cut-off line with no newline, and the next
                 # entry is appended to it. That next entry is whole: recover it.
+                entry = last_entry(raw, entry_start)
+                if entry is None:
+                    continue
                 try:
-                    row = parse(raw[raw.rindex(entry_start, 1):], lineno)
+                    row = parse(entry, lineno)
                 except BAD_LINE:
                     continue
             yield row

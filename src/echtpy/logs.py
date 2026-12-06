@@ -1,5 +1,6 @@
 """The app's log records into the logs table."""
 import json
+import re
 
 import duckdb
 
@@ -7,7 +8,7 @@ from echtpy import errors, store
 from echtpy.errors import integer, line, text, utc
 from echtpy.project import Project
 
-ENTRY_START = '{"id": "log_'  # how the hook starts every line
+ENTRY_START = re.compile(errors.ID_START + "log_")  # see errors.ID_START
 # Logs are many, so they are read, blamed and written this many at a time, never held whole.
 FLUSH_ROWS = 20_000
 

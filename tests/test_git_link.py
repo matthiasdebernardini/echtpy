@@ -452,14 +452,17 @@ def test_dirty_error_on_a_line_that_is_not_code_at_that_sha_blames_nothing(env):
                    "err_00000000c4": sha, "err_00000000c5": None, "err_00000000c6": sha}
 
 
-def test_error_appended_to_a_cut_off_line_is_recovered(env, capsys):
+# Python's default spacing, and the compact JSON an app in another language writes.
+@pytest.mark.parametrize("sep", [None, (",", ":")])
+def test_error_appended_to_a_cut_off_line_is_recovered(env, capsys, sep):
     repo, proj, con = env
     sha = commit(repo, "calc", BASE, {"calc.py": "def share(a, b):\n    return a / b\n"})
     # The app was killed in mid-write: the line stops short and has no newline. The hook then
     # appends the next error to it.
-    cut = error_line("err_00000000d1", sha)[:80]
+    spaced = lambda eid: json.dumps(json.loads(error_line(eid, sha)), separators=sep)
+    cut = spaced("err_00000000d1")[:80]
     proj.log.mkdir(parents=True, exist_ok=True)
-    proj.errors_log.write_text(cut + error_line("err_00000000d2", sha) + "\n", encoding="utf-8")
+    proj.errors_log.write_text(cut + spaced("err_00000000d2") + "\n", encoding="utf-8")
     errors.load(con, proj)
     assert "skipped 1 malformed" in capsys.readouterr().err
     assert con.execute("SELECT error_id, blame_commit FROM errors").fetchall() == [("err_00000000d2", sha)]

@@ -593,12 +593,13 @@ def _stored(project: Project, table: str, column: str, id_: str) -> bool:
 
 
 def _in_raw(path: Path, prefix: str) -> bool:
-    """Whether the hook's file at path holds a record whose id starts with prefix. A byte search,
-    so even a large logs.jsonl is not parsed; it runs only when the store has no match."""
+    """Whether the hook's file at path holds a record whose id starts with prefix. A byte search
+    for an entry start with any JSON spacing, so even a large logs.jsonl is not parsed; it runs
+    only when the store has no match."""
     if not path.is_file() or path.stat().st_size == 0:
         return False
     with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
-        return m.find(f'{{"id": "{prefix}'.encode()) != -1
+        return re.search((errors.ID_START + re.escape(prefix)).encode(), m) is not None
 
 
 def _unstored(name: str, file: str) -> str:
@@ -639,8 +640,11 @@ def newer_logs(project: Project) -> bool:
         row = logs.parse(raw, 0)
     except errors.BAD_LINE:
         # The same recovery as ingest's: a whole record appended to a line cut off mid-write.
+        entry = errors.last_entry(raw, logs.ENTRY_START)
+        if entry is None:
+            return False
         try:
-            row = logs.parse(raw[raw.rindex(logs.ENTRY_START, 1):], 0)
+            row = logs.parse(entry, 0)
         except errors.BAD_LINE:
             return False
     return not _stored(project, "logs", "log_id", row["log_id"])

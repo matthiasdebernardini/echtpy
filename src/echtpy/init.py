@@ -35,7 +35,7 @@ _PYTHON_HOOK = """\
 """
 
 _NO_HOOK = """\
-- The hook for errors and log records is for Python apps. This repo had no Python file when `echtpy init` ran, so `echtpy_hook.py` was left out and `echtpy why error` and `echtpy why log` have nothing to explain. Run `echtpy init` again once the repo has Python code.
+- The hook for errors and log records is for Python apps. This repo had no Python file when `echtpy init` ran, so `echtpy_hook.py` was left out. The app can write `errors.jsonl` and `logs.jsonl` in `.echtpy-log/` itself for `echtpy why error` and `echtpy why log`: the format is in echtpy's README, under Other languages.
 """
 
 # The block for a Python repo; block(python=False) swaps its three hook bullets for one.

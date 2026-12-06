@@ -123,6 +123,16 @@ def test_a_record_appended_to_a_cut_off_line_is_recovered(fx, proj, con, capsys)
     assert {k: r["blame_commit"] for k, r in rows(con).items()} == {"log_0000000000000002": fx.commits["C2"]}
 
 
+def test_a_compact_record_appended_to_a_cut_off_line_is_recovered(fx, proj, con, capsys):
+    # Compact JSON, as an app in another language writes it.
+    compact = lambda id: json.dumps(json.loads(line(id, fx.commits["C4"])), separators=(",", ":"))
+    proj.logs_log.write_text(compact("log_0000000000000001")[:60] + compact("log_0000000000000002") + "\n",
+                             encoding="utf-8")
+    logs.load(con, proj)
+    assert "skipped 1 malformed" in capsys.readouterr().err
+    assert {k: r["blame_commit"] for k, r in rows(con).items()} == {"log_0000000000000002": fx.commits["C2"]}
+
+
 def test_a_repeated_id_keeps_its_last_line(fx, proj, con):
     write(proj, [line("log_0000000000000001", fx.commits["C4"], message="first"),
                  line("log_0000000000000001", fx.commits["C4"], message="second")])
