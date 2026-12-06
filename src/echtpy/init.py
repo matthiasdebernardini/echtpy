@@ -1,5 +1,7 @@
 """echtpy init: tell the project's coding agent where the memory is, keep the memory out of git,
 and put the hook for errors and log records in a Python app."""
+import os
+import re
 import subprocess
 from importlib import resources
 from pathlib import Path
@@ -39,7 +41,9 @@ _NO_HOOK = """\
 # The block for a Python repo; block(python=False) swaps its three hook bullets for one.
 BLOCK = _BLOCK.replace("HOOK_BULLETS\n", _PYTHON_HOOK)
 
-IGNORED = [".echtpy/", ".echtpy-log/"]
+# The default store and log. Both are ignored even when --store or --log moves them: the hook
+# writes to .echtpy-log unless ECHTPY_LOG is set, and an ignored folder that is never used costs nothing.
+DEFAULTS = (".echtpy/", ".echtpy-log/")
 
 HOOK = "echtpy_hook.py"
 
@@ -51,11 +55,34 @@ def block(python: bool = True) -> str:
     return f"{START}\n{body}{END}"
 
 
-def is_python(repo: Path) -> bool:
+def _ignored(project: Project) -> list[str]:
+    """The folders git must ignore, relative to the repo, as POSIX text ending in "/": the two
+    defaults, then the store and the log wherever they are inside the repo."""
+    rels = list(DEFAULTS)
+    for path in (project.store, project.log):
+        try:
+            rel = path.relative_to(project.repo)
+        except ValueError:
+            continue  # outside the repo: git never sees it
+        if rel != Path(".") and rel.as_posix() + "/" not in rels:
+            rels.append(rel.as_posix() + "/")
+    return rels
+
+
+def _pattern(rel: str) -> str:
+    """The .gitignore line for a folder. A custom one is anchored, so a store at mem/ cannot hide
+    src/mem/, and its glob, comment and space characters are escaped, so git matches it as written."""
+    if rel in DEFAULTS:
+        return rel
+    return "/" + re.sub(r"([\\*?\[\]!# ])", r"\\\1", rel)
+
+
+def is_python(project: Project) -> bool:
     """Whether the repo is a Python app, by the files git sees (tracked, or untracked and not
     ignored): it is when it has a .py file or a pyproject.toml, or no file of its own yet (a new
     project). CLAUDE.md and .gitignore are not its own, since init writes them, and neither are
     echtpy's store and log, which git ignores only once init has run."""
+    repo = project.repo
     try:
         out = subprocess.run(["git", "-C", str(repo), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
                              check=True, capture_output=True).stdout
@@ -64,7 +91,7 @@ def is_python(repo: Path) -> bool:
         said = getattr(e, "stderr", b"").decode(errors="replace").strip() or str(e)
         raise SystemExit(f"echtpy: git cannot list the files of {repo}: {said.splitlines()[-1]}") from None
     paths = [p for p in out.decode(errors="surrogateescape").split("\0")
-             if p and p not in ("CLAUDE.md", ".gitignore") and not p.startswith(tuple(IGNORED))]
+             if p and p not in ("CLAUDE.md", ".gitignore") and not p.startswith(tuple(_ignored(project)))]
     return not paths or any(p.endswith(".py") or p.rsplit("/", 1)[-1] == "pyproject.toml" for p in paths)
 
 
@@ -91,21 +118,63 @@ def _claude_md(path: Path, python: bool) -> str | None:
     return f"updated the echtpy block in {path.name}"
 
 
-def _gitignore(path: Path) -> str | None:
+def _not_ignored(repo: Path, rels: list[str]) -> list[str]:
+    """The folders git does not ignore, asked of git itself, so negations, nested .gitignore files
+    and rule order count as git counts them. The user's own excludes file does not: it is not the team's."""
+    missing = []
+    for rel in rels:
+        done = subprocess.run(["git", "-C", str(repo), "-c", f"core.excludesFile={os.devnull}",
+                               "check-ignore", "-q", "--no-index", "--", rel], capture_output=True)
+        if done.returncode == 1:
+            missing.append(rel)
+        elif done.returncode:
+            said = done.stderr.decode(errors="replace").strip() or f"exit {done.returncode}"
+            raise SystemExit(f"echtpy: git check-ignore failed: {said.splitlines()[-1]}")
+    return missing
+
+
+def _gitignore(project: Project) -> str | None:
+    path = project.repo / ".gitignore"
+    missing = _not_ignored(project.repo, _ignored(project))
+    if not missing:
+        return None
     existed = path.exists()
     # Bytes, as git reads it: a pattern in any encoding is left as it is.
     old = path.read_bytes() if existed else b""
-    # As git reads a pattern: trailing spaces dropped, leading spaces kept, so "  .echtpy/" ignores nothing.
-    present = {line.rstrip(b" ") for line in old.splitlines()}
-    # At the root, "/.echtpy/", ".echtpy" and "/.echtpy" ignore the folder as well.
-    missing = [p for p in IGNORED
-               if not present & {f.encode() for f in (p, "/" + p, p.rstrip("/"), "/" + p.rstrip("/"))}]
-    if not missing:
-        return None
+    patterns = [_pattern(rel) for rel in missing]
     sep = b"\n" if old and not old.endswith(b"\n") else b""
-    path.write_bytes(old + sep + "".join(p + "\n" for p in missing).encode())
-    names = ", ".join(missing)
+    path.write_bytes(old + sep + "".join(p + "\n" for p in patterns).encode())
+    # A line at the root overrides an earlier "!" there, but not a .gitignore further down.
+    still = _not_ignored(project.repo, missing)
+    if still:
+        # Put back what was there: a refused run leaves no line behind, so the next one adds none twice.
+        path.write_bytes(old) if existed else path.unlink()
+        raise SystemExit(f"echtpy: {still[0]} is still not ignored by git: a .gitignore below the root re-includes it; "
+                         "remove that rule")
+    names = ", ".join(patterns)
     return f"added {names} to {path.name}" if existed else f"created {path.name} with {names}"
+
+
+def _exposed(project: Project) -> list[str]:
+    """Warnings for files in the store or log that git would commit: tracked ones, which an ignore
+    rule does not drop, and untracked ones a negation such as "!.echtpy/keep" re-includes."""
+    rels = _ignored(project)
+    out = subprocess.run(["git", "--literal-pathspecs", "-C", str(project.repo), "ls-files", "-z", "-t", "--cached",
+                          "--others", "--exclude-standard", "--", *(rel.rstrip("/") for rel in rels)],
+                         check=True, capture_output=True).stdout
+    tracked = dict.fromkeys(rels, 0)
+    loose = dict.fromkeys(rels, 0)
+    for entry in out.decode(errors="surrogateescape").split("\0"):
+        if not entry:
+            continue
+        tag, file = entry.split(" ", 1)
+        for rel in rels:
+            if file.startswith(rel):
+                (loose if tag == "?" else tracked)[rel] += 1
+    return ([f"{n} files in {rel} are tracked by git: run git rm -r --cached {rel}"
+             for rel, n in tracked.items() if n]
+            + [f"{n} files in {rel} are not ignored by git: a negation in a .gitignore re-includes them"
+               for rel, n in loose.items() if n])
 
 
 def hook() -> bytes:
@@ -128,9 +197,9 @@ def run(project: Project) -> list[str]:
     """Write the echtpy block into CLAUDE.md, ignore the store and log, and copy the hook
     to the repo root, where it finds the repo; one line per change. A repo with no Python file
     gets no hook and a block that says so, and every run then adds the line LEFT_OUT, a status
-    rather than a change."""
+    rather than a change. Files in the store or log that git would commit add a warning line each."""
     # Decided before anything is written, so the hook this run writes cannot count.
-    python = is_python(project.repo)
-    changes = [_claude_md(project.repo / "CLAUDE.md", python), _gitignore(project.repo / ".gitignore"),
-               _hook(project.repo / HOOK) if python else LEFT_OUT]
+    python = is_python(project)
+    changes = [_claude_md(project.repo / "CLAUDE.md", python), _gitignore(project),
+               _hook(project.repo / HOOK) if python else LEFT_OUT] + _exposed(project)
     return [c for c in changes if c]

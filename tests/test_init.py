@@ -266,3 +266,45 @@ def test_python_file_added_later_brings_the_hook_and_the_python_block(proj):
     assert claude_md(proj).read_bytes() == b"# My app\n\n" + (BLOCK + "\n").encode()
     assert hook(proj).read_bytes() == HOOK
     assert init.run(proj) == []
+
+
+def ignored(p: Project, rel: str) -> int:
+    return subprocess.run(["git", "-C", str(p.repo), "check-ignore", "-q", "--no-index", "--", rel]).returncode
+
+
+def test_gitignore_follows_custom_store_and_log(proj):
+    proj = Project(**{**vars(proj), "store": proj.repo / "mem", "log": proj.repo / "sub" / "memlog"})
+    claude_md(proj).write_bytes((BLOCK + "\n").encode())
+    assert init.run(proj) == ["created .gitignore with .echtpy/, .echtpy-log/, /mem/, /sub/memlog/"]
+    assert ignored(proj, "mem/") == 0 and ignored(proj, "sub/memlog/") == 0
+    # Anchored: the store's name elsewhere in the repo is app code.
+    assert ignored(proj, "src/mem/") == 1
+    assert init.run(proj) == []
+
+
+def test_gitignore_negation_is_overridden(proj):
+    gitignore(proj).write_bytes(b".echtpy/\n.echtpy-log/\n!.echtpy/\n")
+    claude_md(proj).write_bytes((BLOCK + "\n").encode())
+    assert init.run(proj) == ["added .echtpy/ to .gitignore"]
+    assert ignored(proj, ".echtpy/x") == 0
+
+
+def test_nested_negation_is_refused(proj):
+    proj = Project(**{**vars(proj), "store": proj.repo / "sub" / "mem"})
+    (proj.repo / "sub").mkdir()
+    (proj.repo / "sub" / ".gitignore").write_text("!mem/\n")
+    with pytest.raises(SystemExit, match="still not ignored"):
+        init.run(proj)
+    # Refused, so the line it tried is taken back: a second refused run would add it again.
+    assert not gitignore(proj).exists()
+    gitignore(proj).write_bytes(b"node_modules/\n")
+    with pytest.raises(SystemExit, match="still not ignored"):
+        init.run(proj)
+    assert gitignore(proj).read_bytes() == b"node_modules/\n"
+
+
+def test_tracked_store_is_reported(proj):
+    (proj.repo / ".echtpy").mkdir()
+    (proj.repo / ".echtpy" / "x").write_text("")
+    subprocess.run(["git", "-C", str(proj.repo), "add", "-f", ".echtpy/x"], check=True)
+    assert "1 files in .echtpy/ are tracked by git: run git rm -r --cached .echtpy/" in init.run(proj)
