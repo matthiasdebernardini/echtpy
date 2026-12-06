@@ -19,8 +19,9 @@ logger with a QueueHandler and a direct handler keeps the record twice. The app'
 stays as it was, with one exception: where a handler's emit() raises, the traceback shows one
 more frame, this hook's. Errors and records carry the launch, the process id and one counter per
 process, so the log lines before an error are those of the same launch and process with a
-smaller seq. A record that crossed a multiprocessing queue carries the listener's process and
-counter, not the child's.
+smaller seq. A record that a handler is still emitting while another thread's error is recorded
+can fall on either side of that error. A record that crossed a multiprocessing queue carries the
+listener's process and counter, not the child's.
 
 Standard library only, Python 3.8 and later. echtpy init copies this file to the
 root of the repository; keep it there, since that is how it knows the repo. The import then needs
@@ -32,7 +33,7 @@ import datetime, functools, itertools, json, linecache, logging, os, subprocess,
 ROOT, STARTED = os.path.dirname(os.path.realpath(__file__)), time.time()
 # One launch is one start of the app: a forked child shares it, a spawned child imports this again and gets its own.
 LAUNCH, _seq = "launch_" + os.urandom(6).hex(), itertools.count(1)
-_local, _kept = threading.local(), weakref.WeakSet()
+_local, _kept = threading.local(), {}
 
 
 def _or(default, f, *a):
@@ -61,10 +62,12 @@ _version = functools.lru_cache(None)(lambda: (_sha(), _dirty()))
 
 
 def _place(path):
-    # isfile drops "<string>" and frozen modules, which relpath would place inside ROOT; a virtual
-    # environment inside the repo is not the app's code.
+    # A real module's path is absolute: kept even if the file has gone since, so _changed logs no
+    # version for it. A relative name that is not a file ("<string>", "<frozen ...>", logging's
+    # "(unknown file)", an empty pathname) is dropped, since relpath would place it inside ROOT. A
+    # virtual environment inside the repo is not the app's code.
     p = os.path.relpath(os.path.realpath(path), ROOT).split(os.sep)
-    return "/".join(p) if os.path.isfile(path) and not {"..", ".venv", "venv", "site-packages"} & set(p) else None
+    return "/".join(p) if (os.path.isabs(path) or os.path.isfile(path)) and not {"..", ".venv", "venv", "site-packages"} & set(p) else None
 
 
 # The path inside the repo, or None, also for a path relpath cannot place (another drive, None).
@@ -91,10 +94,12 @@ def _record(exc_type, exc, tb):
 # Kept where a handler emitted, so the app's levels and filters have had their say. One record
 # reaches every handler on its way up, and a MemoryHandler emits it again later: it is kept once,
 # known by identity, as an attribute on the record would show in a formatter that prints them all.
-# A QueueHandler or a MemoryHandler only passes the record on, to handlers that keep it.
+# Known by id, with a weak reference that drops the id when the record dies, so an unhashable
+# record is kept too and two threads cannot both keep one. A QueueHandler or a MemoryHandler only
+# passes the record on, to handlers that keep it, so it is checked before the record counts as kept.
 def _log(handler, record, r, before):
-    if record in _kept or {"QueueHandler", "BufferingHandler"} & {c.__name__ for c in type(handler).__mro__}: return
-    _kept.add(record)
+    if {"QueueHandler", "BufferingHandler"} & {c.__name__ for c in type(handler).__mro__}: return
+    if _kept.setdefault(i := id(record), w := weakref.ref(record, lambda _, i=i, k=_kept: k.pop(i, None))) is not w: return
     # A record a library made is kept too; it names no repo line. The seq is taken before git runs.
     seq, rel, (sha, dirty), m = next(_seq), _rel(r.pathname), _version(), r.__dict__.get("message")
     e = r.exc_info[1] if isinstance(r.exc_info, tuple) and len(r.exc_info) == 3 else None

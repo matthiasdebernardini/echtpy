@@ -61,6 +61,10 @@ def main(mode):
         later = time.time() + 5  # as if the file were edited while the app runs
         os.utime("tally/invoice.py", (later, later))
         invoice.rate("JPY")
+    elif mode == "gone":
+        import os
+        os.remove("tally/invoice.py")  # as if the module were deleted or moved while the app runs
+        invoice.rate("JPY")
     else:
         invoice.rate("JPY")  # mark:run-main
 
@@ -208,6 +212,18 @@ def test_a_file_changed_while_the_app_ran_logs_no_version(app):
     assert e["sha"] is None and e["frames"][-1]["file"] == "tally/invoice.py"
     line = (app / ".echtpy-log" / "errors.jsonl").read_text().splitlines()[0]
     assert errors.parse(line, 1)  # the line still loads
+
+
+@pytest.mark.parametrize("python", PYTHONS)
+def test_a_file_deleted_while_the_app_ran_logs_no_version_and_keeps_its_frame(app, python):
+    # Dropping the gone file's frame would make the caller the innermost frame and blame its commit.
+    out = run(app, "gone", python=python)
+    assert out.returncode == 1 and "KeyError" in out.stderr
+    [e] = errors_of(app)
+    assert e["sha"] is None
+    assert (e["frames"][-1]["file"], e["frames"][-1]["line"]) == ("tally/invoice.py", line_of(INVOICE, "rate"))
+    line = (app / ".echtpy-log" / "errors.jsonl").read_text().splitlines()[0]
+    assert errors.parse(line, 1)
 
 
 def test_outside_a_git_repo_sha_is_null(tmp_path):
@@ -458,6 +474,12 @@ def main(mode):
         os.utime("tally/report.py", (later, later))
         report.start(1)
         logging.info("from the entry point")  # mark:late-main
+    elif mode == "nopath":
+        logging.basicConfig()
+        fields = {"name": "nopath", "levelno": logging.ERROR, "levelname": "ERROR", "msg": "no path"}
+        logging.getLogger("nopath").handle(logging.makeLogRecord(fields))
+        # The name logging itself gives a record when it cannot find the caller.
+        logging.getLogger("nopath").handle(logging.makeLogRecord({**fields, "pathname": "(unknown file)"}))
 
 
 main(sys.argv[1])
@@ -661,6 +683,17 @@ def test_a_record_from_a_file_changed_after_start_logs_no_version(log_app):
         line_of(LOGS_RUN, "late-main"), git(log_app, "rev-parse", "HEAD"))
 
 
+def test_a_record_with_no_real_path_names_no_line(log_app):
+    # A relative name that is no file is not a place in the repo, though relpath would put it there.
+    out = run_logs(log_app, "nopath")
+    assert out.returncode == 0
+    records = logs_of(log_app)
+    assert len(records) == 2
+    for r in records:
+        assert (r["file"], r["line"], r["function"], r["text"]) == (None, None, None, None)
+        assert r["sha"] == git(log_app, "rev-parse", "HEAD")
+
+
 def test_two_launches_have_two_launch_ids(log_app):
     run_logs(log_app, "bare")
     run_logs(log_app, "bare")
@@ -761,6 +794,32 @@ def test_a_record_left_in_a_memory_handlers_buffer_is_not_kept(app):
     out = case_unchanged(app, MEMORY, "never")
     assert (out.returncode, out.stdout, out.stderr) == (0, "", "")
     assert logs_of(app) == []
+
+
+UNHASHABLE = '''\
+import logging
+import sys
+
+
+class Record(logging.LogRecord):
+    # __eq__ without __hash__ makes the record unhashable.
+    def __eq__(self, other):
+        return self is other
+
+
+logging.setLogRecordFactory(Record)
+log = logging.getLogger("app")
+log.propagate = False
+log.addHandler(logging.StreamHandler(sys.stdout))
+log.addHandler(logging.StreamHandler())
+log.warning("an unhashable record")
+'''
+
+
+def test_an_unhashable_record_subclass_is_kept_once(app):
+    out = case_unchanged(app, UNHASHABLE)
+    assert out.stdout == out.stderr == "an unhashable record\n"
+    assert kept(app, "message") == [("an unhashable record",)]
 
 
 REPLACING_FILTER = '''\
