@@ -175,3 +175,16 @@ def test_the_readme_says_the_demo_has_no_log_records():
     finally:
         con.close()
     assert rows == 0 and "The committed demo holds no log records" in README.read_text(encoding="utf-8")
+
+
+def test_evaluation_states_the_gates_counts_on_the_demo(clone, capsys):
+    # EVALUATION.md prints what the gate scans on the committed demo: the counts must be today's.
+    status, out, _ = run(capsys, "gate", "demo", "--secret-env", SECRET_ENV)
+    assert status == 0, out
+    m = re.search(r"scanned (\d+) files, (\d+) text lines, (\d+) parquet cells, (\d+) graph values, (\d+) git objects",
+                  out.splitlines()[-1])
+    assert m, out
+    files, lines, cells, values, objects = (int(n) for n in m.groups())
+    said = (f"the gate reads {files:,} files: {lines:,} lines of text, {cells:,} Parquet cells, "
+            f"{values:,} graph values and {objects:,} git objects.")
+    assert said in (README.parent / "EVALUATION.md").read_text(encoding="utf-8"), said

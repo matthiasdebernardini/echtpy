@@ -35,7 +35,7 @@ You need `git` and [`uv`](https://docs.astral.sh/uv/). Clone this repository, th
 uv run echtpy demo
 ```
 
-The first run unpacks the demo app's git history from `demo/app.bundle` into `demo-app/` (git ignores it), so `git blame` has something to read. Then it prints the walk shown above, from the store committed in `demo/.echtpy/`. If `demo/app.bundle` changes, `echtpy demo` refuses the old `demo-app/`: delete it and run `echtpy demo` again.
+The first run unpacks the demo app's git history from `demo/app.bundle` into `demo-app/` (git ignores it), so `git blame` has something to read. Then it prints the walk shown above, from the store committed in `demo/.echtpy/`. `echtpy demo` refuses a `demo-app/` that is not the bundle's history, such as an old one after `demo/app.bundle` changes: delete it and run `echtpy demo` again.
 
 Then walk the other way, from the task to everything made for it:
 
@@ -82,11 +82,11 @@ flowchart LR
   E -->|"AT line 25"| F
 ```
 
-The walk at the top, as a graph. Dotted: worked out from timing by a rule, whose name is stored on the edge. Solid: read from a record. `BLAMES` is `git blame` at the version that ran, `AT` is the failing frame the hook logged, `CHANGED` is the commit's list of files in git, `EDITED` is a successful edit-tool call, `FOR` and `CITES` are a task id named in the commit message or the prompt, `HAS_RUN` and `SAID` come from the session's and the meeting's transcripts, and `FROM` from the task as it was made.
+The walk at the top, as a graph. Dotted: worked out from timing by a rule, whose name is stored on the edge. Solid: read from a record. `BLAMES` is `git blame` at the version that ran, `AT` is the failing frame the hook logged, `CHANGED` is the commit's list of files in git, `EDITED` is an edit-tool call that did not fail, `FOR` and `CITES` are a task id named in the commit message or the prompt, `HAS_RUN` and `SAID` come from the session's and the meeting's transcripts, and `FROM` from the task as it was made.
 
 `uv run echtpy demo why error --show-query` prints the six queries behind the answer, ready to paste, and `--sql` gives the same answer from the tables alone. In the graph, the step from a commit back through its session and its prompt to the task is one pattern, `(t)<-[:CITES]-(r:Run)<-[:HAS_RUN]-(:Session)-[:MADE]->(c:Commit)`. In the tables, the same step is four joins inside a union. `tests/test_why_parity.py` requires both to print the same answer, and on three real projects, measured before the 2026-12-05 fixes, the two engines agreed on every answer compared. Both queries are printed in [EVALUATION.md](EVALUATION.md#check-it-yourself-with-no-key).
 
-With the Relate command line (`mise install` gets the pinned version), the forward query walks from the client's sentence to every commit made for the task. Run it from the root of the clone:
+With the Relate command line (`mise install` gets the pinned version), the forward query walks from the client's sentence through `FOR` to each commit whose message names the task. Run it from the root of the clone:
 
 ```
 relate query --database demo/.echtpy/links.rl --read-only "MATCH (m:Meeting)-[:SAID]->(q:Segment)<-[:FROM]-(t:Task {id: 'task_59ee4c9e'})<-[:FOR]-(c:Commit)
@@ -164,7 +164,7 @@ The committed demo holds no log records: its app does not use `logging`, so the 
 
 ### Other languages
 
-The hook is Python, but ingest reads plain JSON (JavaScript Object Notation) lines and does not care what wrote them. An app in any language can append one JSON object per line to `.echtpy-log/errors.jsonl` (one uncaught error) or `.echtpy-log/logs.jsonl` (one log record). Write each line, with its newline, in a single append write. Make `"id"` the first key, with any JSON spacing, compact JSON included: a line cut off by a crash is then recovered from the next entry. A line that does not parse is skipped and counted on stderr.
+The hook is Python, but ingest reads plain JSON (JavaScript Object Notation) lines and does not care what wrote them. An app in any language can append one JSON object per line to `.echtpy-log/errors.jsonl` (one uncaught error) or `.echtpy-log/logs.jsonl` (one log record). Write each line, with its newline, in a single append write. Make `"id"` the first key, with any JSON spacing, compact JSON included: a line cut off by a crash is then recovered from the next entry. A line that does not parse is skipped and counted on stderr, and so is a line whose id is not `err_` or `log_` and 1 to 16 lowercase hex digits.
 
 The fields each line needs, and which may be null, are in [EVALUATION.md](EVALUATION.md#other-languages).
 
@@ -179,7 +179,7 @@ Two lines an app written in TypeScript could write, the first in `errors.jsonl` 
 
 The commit, the session, and the prompts in that session up to the commit. The exact edit is best effort and is labelled `found` or `not found`.
 
-`why` answers from the store. When git, `errors.jsonl`, `logs.jsonl` or `tasks.jsonl` holds the commit or the id you named and the store does not, it refuses and says `run echtpy ingest`, and `why error` does the same when the newest error in `errors.jsonl` is not stored yet. A commit that was amended or rebased away is named as such, because ingest does not store it. `why log` still answers when newer records wait in `logs.jsonl`, and says so on stderr. Text search answers from the last ingest, and nothing checks the transcripts for newer sessions.
+`why` answers from the store. When git, `errors.jsonl`, `logs.jsonl` or `tasks.jsonl` holds the commit or the id you named and the store does not, it refuses and says `run echtpy ingest`, and `why error` does the same when the newest error in `errors.jsonl` is not stored yet. A commit that was amended or rebased away is named as such, from 7 hex digits up, because ingest does not store it. `why log` still answers when newer records wait in `logs.jsonl`, and says so on stderr. Text search answers from the last ingest, and nothing checks the transcripts for newer sessions.
 
 Why the exact edit can be missing, and how `why <file:line> --history` walks back through the earlier versions of a line, are in [EVALUATION.md](EVALUATION.md#what-why-promises).
 
@@ -217,6 +217,8 @@ Only `echtpy ask` and `echtpy eval --live` need a key. The provider is Anthropic
 uv run --env-file .env echtpy demo ask "Which commits are not tied to any session? Answer with their full hashes only."
 ```
 
+Each run's record goes into the committed `demo/.echtpy-log/asks/`: do not commit the new file a run in a clone leaves there.
+
 `uv run --env-file .env echtpy demo eval --live` asks all 20 questions again with both toolsets, 40 runs. When it was recorded that cost about $1.18, estimated from token counts at list prices. Everything else in this README runs with no key; the gate needs a stand-in value instead, as shown under the privacy section.
 
 ### Use it on your own project
@@ -229,7 +231,9 @@ echtpy ingest
 echtpy why some/file.py:42
 ```
 
-`echtpy init` puts the block at the top of an existing `AGENTS.md` and the `@AGENTS.md` line at the end of an existing `CLAUDE.md`, and creates either file when there is none. When the two are one file through a symlink, it adds no import. A repo set up by an earlier echtpy keeps its old block in `CLAUDE.md`, so Claude Code sees the block twice: delete the old block, from `<!-- echtpy:start -->` to `<!-- echtpy:end -->`, by hand.
+After updating echtpy, run `echtpy ingest` once: an older store can order two errors of one millisecond differently in Cypher and SQL.
+
+`echtpy init` puts the block at the top of an existing `AGENTS.md` the first time (a later run updates it where it is) and the `@AGENTS.md` line at the end of an existing `CLAUDE.md`, and creates either file when there is none. When the two are one file through a symlink, it adds no import. A repo set up by an earlier echtpy keeps its old block in `CLAUDE.md`, so Claude Code sees the block twice: delete the old block, from `<!-- echtpy:start -->` to `<!-- echtpy:end -->`, by hand.
 
 Your project's store holds your real Claude Code history. `echtpy init` git-ignores it. Keep it that way: see the privacy section below.
 
@@ -243,7 +247,7 @@ The demo is a small invoice-totals app, `tally`, that Claude Code (version 2.1.3
 
 Real Claude Code history cannot be published. Besides secrets that pass through a session, every transcript carries the user's own instruction files. So:
 
-- A project's store and log are git-ignored by `echtpy init`, also where `--store` and `--log` put them elsewhere inside the repo. `init` warns about files in them that git tracks or does not ignore.
+- A project's store and log are git-ignored by `echtpy init`, also where `--store` and `--log` put them elsewhere inside the repo. `init` warns about files in them that git tracks or does not ignore. Only committed `.gitignore` rules count, not `.git/info/exclude`, and a store or log at the repo root is refused.
 - `echtpy ask` and `echtpy eval --live` are the only commands that call a model. They send Anthropic the rows their queries return (at most 50 rows and 4,000 characters per query), and these can be prompts, commits, errors, log records and meeting sentences. Every other command runs on your machine, but what `echtpy why` prints goes into the context of the agent that runs it.
 - The only history in this repository is the demo, recorded under a clean configuration.
 - `echtpy gate` reads everything that would be published and fails on what should not be there.
@@ -261,12 +265,14 @@ The ones to know before trusting an answer. The full list is in [EVALUATION.md](
 - **Rule 3 is the weakest, and the other two are not certain.** Rule 3 checks who wrote a commit, not where it was made, so a trusted author's commit made elsewhere and fetched later is still tied when one session's long shell call covers its times. Rule 2 checks neither where the `git commit` ran nor whether it succeeded, and rule 1 matches a printed 7-character hash with no check of the time.
 - **The exact edit is best effort.** Files written by shell commands have no exact edit, and on three real projects it was found for 1, 7 and 1 of 30 random lines (measured before the 2026-12-05 fixes).
 - **A session kept from outside the repo is kept whole**, with its prompts and tool calls about other projects, one more reason never to share or commit a store.
+- **A session is matched by the folder it ran in.** One recorded where another project lived then, at a path that is this repo or a live worktree of it now, is read as this repo's.
 - **Git keeps whole seconds**, so an edit or a prompt in a commit's second counts as before the commit, also when it really came just after it.
 - **A task is tied to work only by its id**, in the commit message or in a prompt of the session sent before the commit. Nothing reads the meeting to find tasks.
 - **Tasks and meetings live in `.echtpy-log/`.** A checkout that does not have that folder, such as a cloud agent's fresh clone, has no tasks or meetings, because git ignores the folder.
 - **The hook is Python only.** An app in another language writes `errors.jsonl` and `logs.jsonl` itself, in the format under [Other languages](#other-languages). `why` for lines, commits and text works for any language.
 - **A log record is what a handler emitted.** A custom `handle`, a redaction in a formatter, a `QueueHandler` and a `MemoryHandler` each change what is kept or where it falls in the order, as the [full list](EVALUATION.md#limits) says. The committed demo holds no log records, so log records are measured on generated data only (see EVALUATION.md).
 - **Claude Code only.** The transcript format is Claude Code's, and it is not a documented, stable format. Tested with Claude Code 2.1.334 and 2.1.336.
+- **Linux and macOS only.** It has not been run on Windows: ingest's lock and the query worker's pipe handling are Unix only, so it fails there at start.
 - **The gate is a net, not a proof.** It does not find a secret that is split across lines, encoded or compressed inside a file it reads as text.
 - **One demo, one small app.** The evaluation's numbers come from 4 sessions and 6 commits. They show how the tools behave, not how they scale.
 
@@ -295,7 +301,7 @@ Ideas that carried over: keep the raw record whole and rebuild everything else f
 
 echtpy was built with Claude Code. The main session ran on Claude Fable 5.2 and delegated most of the code to subagents on other Claude models, mainly Claude Opus 5.5. Each build step was checked by a separate agent told to break it, and by the test suite.
 
-On 2026-12-05 the whole repository was reviewed by Gemini 4 Neon (through the Antigravity command line) and GPT Astra 6.2 (through the Codex command line). Each fault they found was reproduced before it was fixed. The fixes were then reviewed by the same two models, by SWE-2.1 (through the Devin command line) and by one Claude Opus 5.5 reviewer. The evaluation and the comparison ran Claude Opus 5.5 and Claude Sonnet 5.5 as the models under test, not as build tools.
+On 2026-12-05 the whole repository was reviewed by Gemini 4 Neon (through the Antigravity command line) and GPT Astra 6.2 (through the Codex command line). Each fault they found was reproduced before it was fixed. The fixes were then reviewed by the same two models, by SWE-2.1 (through the Devin command line) and by one Claude Opus 5.5 reviewer. Those reviews found further faults, each reproduced before it was fixed; the claims that did not reproduce changed nothing. The evaluation and the comparison ran Claude Opus 5.5 and Claude Sonnet 5.5 as the models under test, not as build tools.
 
 The transcripts of that build are real private history and are not in this repository, for the reasons in the privacy section. The transcripts that are here, in `demo/transcripts/`, are the demo's: Claude Code on Opus 5.5 building the small app. The raw records of `echtpy ask` on Opus 5.5 are in `demo/.echtpy-log/asks/`.
 
