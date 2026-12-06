@@ -6,9 +6,11 @@
 # from the image record.sh builds: prepare (reads demo/), the agent (sees only the prepared repo and
 # configuration), and the grade (no network).
 # A results folder holds one model's trials: RESULTS (default demo/compare) gets each trial's
-# grade.json and fix.diff in <arm>-<n>/. A run replaces only the arms it runs: it removes their trial
-# folders first and keeps the other arms', so one arm can be added to an earlier run of the same
-# model. Then the report and the privacy gate over RESULTS.
+# grade.json and fix.diff in <arm>-<n>/. A run replaces only the arms it runs, and only when every
+# trial produced a grade and the new trials pass the privacy gate. Each trial is written to a
+# temporary stage first. If any trial has no grade, or the gate fails, RESULTS is left as it was and
+# the stage's path is printed. The other arms' trials stay, so one arm can be added to an earlier run
+# of the same model. Then the report over RESULTS.
 #
 # usage: demo/record/compare.sh [TRIALS] [MODEL]      (defaults: 10, claude-opus-5-5)
 #   ARMS=told demo/record/compare.sh 10                                       the told arm, into demo/compare
@@ -17,13 +19,18 @@
 # Needs Docker, uv and ANTHROPIC_API_KEY in the environment. It spends model credit: every trial
 # is one agent run of up to BUDGET_USD (default 2) dollars, one per arm and trial number.
 # DRY_RUN=1 does everything but the agent call and needs no key. It never writes into demo/: its
-# grades and the report stay in a temporary folder whose path is printed.
+# grades and the report stay in a temporary folder whose path is printed. A dry run with a trial
+# that produced no grade exits 1, like a real one.
 # The raw output of each trial (the agent's result JSON, its transcript, the repo it left) stays in
 # a temporary folder whose path is printed: transcripts hold Claude Code's own system prompt, which
 # is not published.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 TRIALS="${1:-10}"
+# 0 would replace an arm with nothing, and BSD seq counts down from 1 to 0.
+case "$TRIALS" in
+  '' | *[!0-9]* | 0*) echo "compare.sh: TRIALS must be a whole number of at least 1" >&2; exit 2 ;;
+esac
 MODEL="${2:-claude-opus-5-5}"
 ARMS="${ARMS:-echtpy git told instructed}"
 NARMS=0
@@ -58,21 +65,13 @@ else
   AGENT_ENV=(-e ANTHROPIC_API_KEY -e BUDGET_USD)
   GRADE_FLAG=()
   RESULTS="${RESULTS:-demo/compare}"
-  # Before anything is removed or paid for: the folder must not hold another model's trials.
+  # Before anything is paid for: the folder must not hold another model's trials.
   python3 demo/record/compare.py check "$RESULTS" "$MODEL"
-  # Only the trial folders of the arms this run makes, <arm>-<digits>: the other arms' stay.
-  for arm in $ARMS; do
-    for old in "$RESULTS/$arm"-*; do
-      case "${old##*/"$arm"-}" in
-        '' | *[!0-9]*) continue ;;
-      esac
-      rm -rf "$old"
-    done
-  done
 fi
-mkdir -p "$RESULTS"
 
 docker build -q -f demo/record/Dockerfile -t echtpy-record .
+# The new trials gather here and reach RESULTS only once all of them are graded and gated.
+STAGE="$(mktemp -d)"
 NO_GRADE=0
 for n in $(seq 1 "$TRIALS"); do
   for arm in $ARMS; do
@@ -98,9 +97,9 @@ for n in $(seq 1 "$TRIALS"); do
       echo "trial $n: preparing the $arm arm failed" >&2
     fi
     if [ -f "$TRIAL/out/grade.json" ]; then
-      mkdir -p "$RESULTS/$arm-$n"
-      cp "$TRIAL/out/grade.json" "$RESULTS/$arm-$n/"
-      if [ -f "$TRIAL/out/fix.diff" ]; then cp "$TRIAL/out/fix.diff" "$RESULTS/$arm-$n/"; fi
+      mkdir -p "$STAGE/$arm-$n"
+      cp "$TRIAL/out/grade.json" "$STAGE/$arm-$n/"
+      if [ -f "$TRIAL/out/fix.diff" ]; then cp "$TRIAL/out/fix.diff" "$STAGE/$arm-$n/"; fi
     else
       NO_GRADE=$((NO_GRADE + 1))
     fi
@@ -108,9 +107,30 @@ for n in $(seq 1 "$TRIALS"); do
 done
 
 echo "Trials that produced no grade: $NO_GRADE of $((TRIALS * NARMS))"
+if [ "$NO_GRADE" != 0 ]; then
+  # The graded trials were paid for: keep them where they can be looked at.
+  echo "compare.sh: $NO_GRADE of $((TRIALS * NARMS)) trials produced no grade; $RESULTS was not changed; the graded trials are in $STAGE" >&2
+  exit 1
+fi
+if [ "$DRY" = 0 ]; then
+  # Only the new trials need the gate: the arms kept from earlier runs passed it when they were published.
+  if ! uv run echtpy gate "$STAGE"; then
+    echo "compare.sh: the new trials did not pass the gate; $RESULTS was not changed; they are in $STAGE" >&2
+    exit 1
+  fi
+  # Only the trial folders of the arms this run made, <arm>-<digits>: the other arms' stay.
+  for arm in $ARMS; do
+    for old in "$RESULTS/$arm"-*; do
+      case "${old##*/"$arm"-}" in
+        '' | *[!0-9]*) continue ;;
+      esac
+      rm -rf "$old"
+    done
+  done
+  mkdir -p "$RESULTS"
+fi
+mv "$STAGE"/* "$RESULTS"/
 python3 demo/record/compare.py report "$RESULTS"
 if [ "$DRY" = 1 ]; then
   echo "Dry run: grades and diffs in $RESULTS; nothing was written to demo/"
-else
-  uv run echtpy gate "$RESULTS"
 fi

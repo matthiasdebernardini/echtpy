@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -439,3 +440,36 @@ def test_the_two_columns_the_report_does_not_print(folder, counts):
         named += bool(re.search(r"Dana|client", g["final_text"] or ""))
         got[g["arm"]] = (exact, named)
     assert got == counts
+
+
+@pytest.mark.parametrize("fails", ["build_fails", "run_fails"])
+def test_a_failed_run_leaves_the_published_trials(tmp_path, fails):
+    """compare.sh writes new trials to a stage and swaps them in only when every one is graded: a run
+    that breaks off, or whose trials produce no grade, leaves the arm's published trials as they were.
+    A fake docker comes first on PATH, so nothing is built and no model is called."""
+    repo = tmp_path / "repo"
+    (repo / "demo" / "record").mkdir(parents=True)
+    git(tmp_path, "init", "-q", str(repo))
+    for name in ("compare.sh", "compare.py", "compare-prompt.txt"):
+        shutil.copy(RECORD / name, repo / "demo" / "record" / name)
+    write_grade(repo / "demo" / "compare", "told-1", arm="told", outcome="kept")
+    published = (repo / "demo" / "compare" / "told-1" / "grade.json").read_bytes()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    build = "exit 1" if fails == "build_fails" else "exit 0"
+    (bin_dir / "docker").write_text(f'#!/bin/sh\nif [ "$1" = build ]; then {build}; fi\nexit 1\n')
+    (bin_dir / "docker").chmod(0o755)
+    # TMPDIR keeps the stage and the trial folders inside tmp_path.
+    env = os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "ARMS": "told", "ANTHROPIC_API_KEY": "dummy",
+                        "TMPDIR": str(tmp_path)}
+    env.pop("DRY_RUN", None)
+    run = subprocess.run(["bash", "demo/record/compare.sh", "1", "m"], cwd=repo, env=env, capture_output=True,
+                         text=True)
+
+    assert run.returncode != 0
+    assert (repo / "demo" / "compare" / "told-1" / "grade.json").read_bytes() == published
+    if fails == "run_fails":
+        assert "was not changed" in run.stderr
+        stage = re.search(r"the graded trials are in (\S+)", run.stderr).group(1)
+        assert Path(stage).is_dir()
