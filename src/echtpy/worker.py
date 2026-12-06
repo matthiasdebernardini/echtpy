@@ -23,6 +23,11 @@ def _sql(project, timeout: float):
 
     def run(query: str, limit: int | None) -> list[dict]:
         cols, rows = ask.select(con, query, limit, timeout)
+        # A dict keeps only the last of two equal names, so the query is turned away instead of
+        # losing a column without a word (Relate refuses the same case for Cypher itself).
+        dup = next((c for i, c in enumerate(cols) if c in cols[:i]), None)
+        if dup is not None:
+            raise ask.Refused(f"two result columns are both named {dup!r}; give each its own name with AS")
         return [dict(zip(cols, r)) for r in rows]
 
     # Either can leave the database invalidated, failing every later call: this process ends.

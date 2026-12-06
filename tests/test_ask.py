@@ -401,6 +401,53 @@ def test_sql_connection_is_rebuilt_after_a_fatal_error(proj, tmp_path, monkeypat
         assert t.call("sql", {"query": "SELECT current_setting('lock_configuration') AS l"})[0] == '{"l": true}'
 
 
+# The sql process, except that SELECT 1 AS a answers only after half a second.
+SLOW_WORKER = """
+import time
+from echtpy import ask, worker
+select = ask.select
+def slow(con, query, *args):
+    if query == "SELECT 1 AS a":
+        time.sleep(0.5)
+    return select(con, query, *args)
+ask.select = slow
+worker.main()
+"""
+
+
+@pytest.mark.parametrize("error", [PermissionError("ps denied"), KeyboardInterrupt()])
+def test_a_query_stopped_while_waiting_leaves_no_reply_behind(proj, monkeypatch, error):
+    monkeypatch.setattr(ask, "WORKER", ["-I", "-c", SLOW_WORKER])
+    rss, calls = ask._rss, []
+
+    def failing_once(pid):
+        calls.append(pid)
+        if len(calls) == 1:
+            raise error
+        return rss(pid)
+
+    with ask.Tools(proj, "log-only") as t:
+        monkeypatch.setattr(ask, "_rss", failing_once)
+        with pytest.raises(type(error)):
+            t.call("sql", {"query": "SELECT 1 AS a"})
+        assert t.db.proc is None  # its unread reply ended with it
+        assert t.call("sql", {"query": "SELECT 2 AS a"}) == ('{"a": 2}', 1, False)
+
+
+@pytest.mark.parametrize("query, name", [("SELECT 1 AS id, 2 AS id", "id"),
+                                         ("SELECT count(*), count(*) FROM commits", "count_star()"),
+                                         ("SELECT * FROM commits a JOIN commits b ON a.hash = b.hash", "hash")])
+def test_sql_refuses_duplicate_column_names(proj, query, name):
+    with ask.Tools(proj, "log-only") as t:
+        with pytest.raises(ask.Refused, match=re.escape(repr(name))):
+            t.call("sql", {"query": query})
+        text = t.call("sql", {"query": "SELECT a.hash AS a, b.hash AS b FROM commits a "
+                                       "JOIN commits b ON a.hash = b.hash LIMIT 1"})[0]
+        assert list(json.loads(text)) == ["a", "b"]
+    # The positional rows evaluate reads keep both columns.
+    assert ask.select(ask.connect(proj, ask.VISIBLE_TABLES), "SELECT 1 AS id, 2 AS id") == (["id", "id"], [(1, 2)])
+
+
 def test_sql_errors_are_duckdbs_own(proj):
     # The class and the text a query's error has in DuckDB itself; a recorded BinderException is
     # replayed and compared.

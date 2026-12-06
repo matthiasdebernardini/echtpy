@@ -176,7 +176,9 @@ class Worker:
     """One query tool's engine in its own process, echtpy.worker: kind "sql" over a project's
     tables or "cypher" over links.rl. Started at the first query and again after one was
     stopped. While it waits for a reply the parent watches the process and kills it when it is
-    late or holds more than memory bytes, since neither engine can be trusted to stop itself."""
+    late or holds more than memory bytes, since neither engine can be trusted to stop itself.
+    A query that ends any other way, an exception while it waits included, ends the process too,
+    so no reply is left unread for the next query."""
 
     def __init__(self, kind: str, target, memory: int):
         self.kind, self.target, self.memory = kind, target, memory
@@ -187,24 +189,30 @@ class Worker:
             self.proc = subprocess.Popen([sys.executable, *WORKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             pickle.dump((self.kind, self.target, TIMEOUT_S), self.proc.stdin)
         try:
-            pickle.dump((query, limit), self.proc.stdin)
-            self.proc.stdin.flush()
-        except BrokenPipeError:
-            pass  # it has ended; the read below finds out why
-        # A second past the engine's own timeout, which answers in time whenever it can.
-        deadline = time.monotonic() + TIMEOUT_S + 1
-        kind = value = None
-        while kind is None:
-            left = deadline - time.monotonic()
-            if io_select.select([self.proc.stdout], [], [], max(0, min(POLL_S, left)))[0]:
-                try:
-                    kind, value = pickle.load(self.proc.stdout)
-                except (EOFError, pickle.UnpicklingError):
-                    kind = "died"
-            elif left <= 0:
-                kind = "late"
-            elif _rss(self.proc.pid) > self.memory:
-                kind = "memory"
+            try:
+                pickle.dump((query, limit), self.proc.stdin)
+                self.proc.stdin.flush()
+            except BrokenPipeError:
+                pass  # it has ended; the read below finds out why
+            # A second past the engine's own timeout, which answers in time whenever it can.
+            deadline = time.monotonic() + TIMEOUT_S + 1
+            kind = value = None
+            while kind is None:
+                left = deadline - time.monotonic()
+                if io_select.select([self.proc.stdout], [], [], max(0, min(POLL_S, left)))[0]:
+                    try:
+                        kind, value = pickle.load(self.proc.stdout)
+                    except (EOFError, pickle.UnpicklingError):
+                        kind = "died"
+                elif left <= 0:
+                    kind = "late"
+                elif _rss(self.proc.pid) > self.memory:
+                    kind = "memory"
+        except BaseException:
+            # Stopped before its reply was read: end the process so no later query reads that reply.
+            self.proc.kill()
+            self.close()
+            raise
         if kind == "ok":
             return value
         if kind == "error":
