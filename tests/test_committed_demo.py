@@ -82,6 +82,7 @@ def test_a_planted_key_fails_the_gate(clone, capsys, planted, rule):
 def test_the_store_rebuilds_to_the_same_rows(clone, capsys):
     store = clone / "demo" / ".echtpy"
     committed, committed_graph = table_rows(store), graph_counts(store)
+    views = (store / "views.sql").read_text(encoding="utf-8")
     assert committed["sessions"] and committed["commits"] and committed["errors"]
     shutil.rmtree(store)
     status, _, _ = run(capsys, "demo", "ingest", "--json")
@@ -90,6 +91,8 @@ def test_the_store_rebuilds_to_the_same_rows(clone, capsys):
     for table in schema.TABLE_NAMES:
         assert rebuilt[table] == committed[table], table
     assert graph_counts(store) == committed_graph
+    # A view changed in schema.py and not rebuilt here would leave the published store behind the code.
+    assert (store / "views.sql").read_text(encoding="utf-8") == views
 
 
 def test_the_latest_error_reaches_the_clients_sentence_and_exact_edit(clone, capsys):
