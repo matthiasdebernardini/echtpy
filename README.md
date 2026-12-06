@@ -82,9 +82,9 @@ flowchart LR
   E -->|"AT line 25"| F
 ```
 
-The walk at the top, as a graph. Dotted: worked out from timing by a rule, whose name is stored on the edge. Solid: read from a record. `BLAMES` is `git blame` at the version that ran, `AT` is the failing frame the hook logged, `CHANGED` is the commit's list of files in git, `EDITED` is an edit-tool call that did not fail, `FOR` and `CITES` are a task id named in the commit message or the prompt, `HAS_RUN` and `SAID` come from the session's and the meeting's transcripts, and `FROM` from the task as it was made.
+The walk at the top, as a graph. Dotted: worked out from timing by a rule, whose name is stored on the edge. Solid: read from a record. Where each link comes from is in [The graph, link by link](EVALUATION.md#the-graph-link-by-link).
 
-`uv run echtpy demo why error --show-query` prints the six queries behind the answer, ready to paste, and `--sql` gives the same answer from the tables alone. In the graph, the step from a commit back through its session and its prompt to the task is one pattern, `(t)<-[:CITES]-(r:Run)<-[:HAS_RUN]-(:Session)-[:MADE]->(c:Commit)`. In the tables, the same step is four joins inside a union. `tests/test_why_parity.py` requires both to print the same answer, and on three real projects, measured before the 2026-12-05 fixes, the two engines agreed on every answer compared. Both queries are printed in [EVALUATION.md](EVALUATION.md#check-it-yourself-with-no-key).
+In the graph, the step from a commit back through its session and its prompt to the task is one pattern, `(t)<-[:CITES]-(r:Run)<-[:HAS_RUN]-(:Session)-[:MADE]->(c:Commit)`. In the tables, the same step is four joins inside a union. Both queries are printed in [EVALUATION.md](EVALUATION.md#check-it-yourself-with-no-key).
 
 With the Relate command line (`mise install` gets the pinned version), the forward query walks from the client's sentence through `FOR` to each commit whose message names the task. Run it from the root of the clone:
 
@@ -107,7 +107,7 @@ rows[2]{speaker,second,commit,session,rule,files,errors}:
   Dana,23.0,5e5844c,aedda6d9,commit_call_window,["tally/invoice.py","tests/test_invoice.py"],0
 ```
 
-From Dana's sentence forward: two commits were made for the task, and both are tied by rule `commit_call_window`. Two logged errors blame the first, `4a4f7e9`, from session `895b3fa1`. The second, `5e5844c`, added yen, came from another session, `aedda6d9`, and has none. The `FOR` link exists only because each commit message names the task id: `5e5844c` names it in its body.
+The `FOR` link exists only because each commit message names the task id: `5e5844c` names it in its body.
 
 ## What was measured
 
@@ -154,21 +154,19 @@ Claude Code does not record which commit a session made. echtpy works it out fro
 2. `commit_call_window`: the commit's commit time and author time both fall inside a `git commit` shell call.
 3. `shell_call_window`: the same for any shell call in the repo, if that gives exactly one session, and only when the commit's author email is on a commit that rule 1 or rule 2 tied in this project.
 
-Rule 3 is the weakest: it checks who wrote a commit, not where it was made. A commit that no rule ties to exactly one session stays untied. In the demo 4 of 6 commits are tied, and the build commit `a9b5f88` is the amend case: the agent made it in one shell call and amended it in the next, so no rule ties it. Which sessions are read, and every detail of the rules, are in [EVALUATION.md](EVALUATION.md#the-rule-that-ties-a-commit-to-a-session).
+Rule 3 is the weakest: it checks who wrote a commit, not where it was made. A session that ran inside the repo is read. One that never did is kept only if it changed the repo, and a failed file tool call is no such evidence. Which sessions are read, the demo's ties, and every detail of the rules, are in [EVALUATION.md](EVALUATION.md#the-rule-that-ties-a-commit-to-a-session).
 
 ### The hook: errors and log records
 
-`echtpy init` copies `echtpy_hook.py` (51 lines of code, standard library only) into a repo that has Python in it or is still empty; put `import echtpy_hook` at the app's entry point. Every uncaught error, and every record that one of the app's `logging` handlers emits, is then appended to a file in `.echtpy-log/` with the frames or the line inside the repo and the git version that was running. At ingest, echtpy runs `git blame` on the failing line **at the version that ran**, not at today's version, and if a file in the traceback changed, moved or was deleted after the app started, no version is logged and `why` says the version is not known.
+`echtpy init` copies `echtpy_hook.py` into a repo that has Python in it or is still empty; put `import echtpy_hook` at the app's entry point. Every uncaught error, and every record that one of the app's `logging` handlers emits, is then appended to a file in `.echtpy-log/` with the git version that was running. At ingest, echtpy runs `git blame` on the failing line **at the version that ran**, not at today's version.
 
-The committed demo holds no log records: its app does not use `logging`, so the `logs` table is empty, `uv run echtpy demo why log` prints `echtpy: no log records in the store` and exits 2, and `why log` is tested only on invented records (`tests/test_why.py`). The hook's cost, what a log can hold and who reads it are in [EVALUATION.md](EVALUATION.md#the-hook-errors-and-log-records).
+The committed demo holds no log records: its app does not use `logging`, so `why log` is tested only on invented records (`tests/test_why.py`). Why a version can be missing, the hook's cost, what a log can hold and who reads it are in [EVALUATION.md](EVALUATION.md#the-hook-errors-and-log-records).
 
 ### Other languages
 
-The hook is Python, but ingest reads plain JSON (JavaScript Object Notation) lines and does not care what wrote them. An app in any language can append one JSON object per line to `.echtpy-log/errors.jsonl` (one uncaught error) or `.echtpy-log/logs.jsonl` (one log record). Write each line, with its newline, in a single append write. Make `"id"` the first key, with any JSON spacing, compact JSON included: a line cut off by a crash is then recovered from the next entry. A line that does not parse is skipped and counted on stderr, and so is a line whose id is not `err_` or `log_` and 1 to 16 lowercase hex digits.
+The hook is Python, but an app in any language can append plain JSON (JavaScript Object Notation) lines, one object per line, to `.echtpy-log/errors.jsonl` (one uncaught error) or `.echtpy-log/logs.jsonl` (one log record). Make `"id"` the first key, with any JSON spacing, compact JSON included: a line cut off by a crash is then recovered from the next entry. A line that does not parse is skipped and counted on stderr, and so is a line whose id is not `err_` or `log_` and 1 to 16 lowercase hex digits. The fields each line needs, and which may be null, are in [EVALUATION.md](EVALUATION.md#other-languages).
 
-The fields each line needs, and which may be null, are in [EVALUATION.md](EVALUATION.md#other-languages).
-
-Two lines an app written in TypeScript could write, the first in `errors.jsonl` and the second in `logs.jsonl`, with `SHA` standing for the full 40-character hash of the commit that ran. The log line is compact JSON:
+Two lines an app written in TypeScript could write, the first in `errors.jsonl` and the second in `logs.jsonl`, with `SHA` standing for the full 40-character hash of the commit that ran:
 
 ```jsonl
 {"id": "err_a1b2c3d4e5", "ts": "2026-12-05T18:04:11.532+00:00", "type": "Error", "message": "unknown currency XYZ", "launch": "launch_3f9c0e1a2b4d", "pid": 4242, "seq": 2, "sha": "SHA", "dirty": false, "frames": [{"file": "src/main.ts", "line": 2, "function": "main", "text": "toMinor(5, \"XYZ\");"}, {"file": "src/units.ts", "line": 5, "function": "toMinor", "text": "throw new Error(`unknown currency ${currency}`);"}]}
@@ -177,15 +175,11 @@ Two lines an app written in TypeScript could write, the first in `errors.jsonl` 
 
 ### What `why` promises
 
-The commit, the session, and the prompts in that session up to the commit. The exact edit is best effort and is labelled `found` or `not found`.
-
-`why` answers from the store. When git, `errors.jsonl`, `logs.jsonl` or `tasks.jsonl` holds the commit or the id you named and the store does not, it refuses and says `run echtpy ingest`, and `why error` does the same when the newest error in `errors.jsonl` is not stored yet. A commit that was amended or rebased away is named as such, from 7 hex digits up, because ingest does not store it. `why log` still answers when newer records wait in `logs.jsonl`, and says so on stderr. Text search answers from the last ingest, and nothing checks the transcripts for newer sessions.
-
-Why the exact edit can be missing, and how `why <file:line> --history` walks back through the earlier versions of a line, are in [EVALUATION.md](EVALUATION.md#what-why-promises).
+The commit, the session, and the prompts in that session up to the commit. The exact edit is best effort and is labelled `found` or `not found`. When git, `errors.jsonl`, `logs.jsonl` or `tasks.jsonl` holds the commit or the id you named and the store does not, `why` refuses and says `run echtpy ingest`, and `why error` does the same when the newest error in `errors.jsonl` is not stored yet. The rest, `why <file:line> --history` included, is in [EVALUATION.md](EVALUATION.md#what-why-promises).
 
 ### One step further back: the sentence in a meeting
 
-Work for a client often starts as one sentence in a call. `echtpy meetings add` keeps the call's transcript, a person or the agent makes a task from one sentence with `echtpy tasks add --from`, and a prompt or a commit message that names the task id ties the work to it: no model makes the task and nothing is guessed. How the demo was set up, what is kept from a transcript and who it reaches are in [EVALUATION.md](EVALUATION.md#one-step-further-back-the-sentence-in-a-meeting).
+`echtpy meetings add` keeps the call's transcript, a person or the agent makes a task from one sentence with `echtpy tasks add --from`, and a prompt or a commit message that names the task id ties the work to it: no model makes the task and nothing is guessed. How the demo was set up, what is kept from a transcript and who it reaches are in [EVALUATION.md](EVALUATION.md#one-step-further-back-the-sentence-in-a-meeting).
 
 ## Which Relate store mode, and why
 
@@ -199,15 +193,17 @@ Relate allows no reader beside a writer on a single file, so ingest rebuilds the
 
 | Command | What it does |
 |---|---|
-| `echtpy ingest` | Rebuilds tables and links for the current project. Safe to re-run |
-| `echtpy why <file:line \| commit \| error \| err_id \| log \| log_id \| task_id \| "text">` | Prints the walk, with ids. No model. `--json`, `--sql`, `--show-query`, and `--history` for a line |
-| `echtpy init` | Writes a short block into the project's `AGENTS.md` so the agent knows where the memory is and when to ask it, and adds an `@AGENTS.md` line to `CLAUDE.md` so Claude Code reads the block. Git-ignores the store, and copies the hook for errors and log records into a Python or empty repo |
-| `echtpy meetings [add FILE \| show ID]` | Lists the meeting transcripts, adds one, or prints one turn by turn with its segment ids. Reads the kept files directly. `--json` |
-| `echtpy tasks [add --from SEGMENT "title"]` | Lists tasks with their sentence, the prompts that name them and the commits made for them, or makes one from a sentence. The list reads the store, so a new task appears after the next `echtpy ingest`. `--json` |
-| `echtpy ask "<question>"` | A small model loop with read-only tools over the store. Needs a model key: see [Model key](#model-key) |
-| `echtpy eval [questions.json]` | Grades the recorded runs of two toolsets and replays their queries. No key. `--live` runs them again |
-| `echtpy gate PATH...` | Fails when files hold secrets or private data. Looks for the value of `ANTHROPIC_API_KEY`, or of each variable named with `--secret-env`, and refuses to run when one is unset or shorter than 16 characters |
+| `echtpy ingest` | Rebuilds tables and links for the current project, safe to re-run |
+| `echtpy why <file:line \| commit \| error \| err_id \| log \| log_id \| task_id \| "text">` | Prints the walk, with ids and no model (`--json`, `--sql`, `--show-query`, `--history`) |
+| `echtpy init` | Writes the `AGENTS.md` block and the `@AGENTS.md` line, git-ignores the store and copies the hook into a Python or empty repo |
+| `echtpy meetings [add FILE \| show ID]` | Lists the meeting transcripts, adds one, or prints one turn by turn (`--json`) |
+| `echtpy tasks [add --from SEGMENT "title"]` | Lists tasks from the store, or makes one from a sentence (`--json`) |
+| `echtpy ask "<question>"` | A small model loop with read-only tools over the store, which needs a [model key](#model-key) |
+| `echtpy eval [questions.json]` | Grades the recorded runs of two toolsets and replays their queries, with no key (`--live` runs them again) |
+| `echtpy gate PATH...` | Fails when files hold secrets or private data |
 | `echtpy demo [command]` | Runs any of the above against the committed demo, except `gate`, `init`, `meetings add` and `tasks add` |
+
+What each command does in full is in [Commands, in full](EVALUATION.md#commands-in-full).
 
 ### Model key
 
@@ -217,9 +213,7 @@ Only `echtpy ask` and `echtpy eval --live` need a key. The provider is Anthropic
 uv run --env-file .env echtpy demo ask "Which commits are not tied to any session? Answer with their full hashes only."
 ```
 
-Each run's record goes into the committed `demo/.echtpy-log/asks/`: do not commit the new file a run in a clone leaves there.
-
-`uv run --env-file .env echtpy demo eval --live` asks all 20 questions again with both toolsets, 40 runs. When it was recorded that cost about $1.18, estimated from token counts at list prices. Everything else in this README runs with no key; the gate needs a stand-in value instead, as shown under the privacy section.
+`uv run --env-file .env echtpy demo eval --live` asks all 20 questions again with both toolsets, 40 runs. When it was recorded that cost about $1.18, estimated from token counts at list prices.
 
 ### Use it on your own project
 
@@ -233,44 +227,38 @@ echtpy why some/file.py:42
 
 After updating echtpy, run `echtpy ingest` once: an older store can order two errors of one millisecond differently in Cypher and SQL.
 
-`echtpy init` puts the block at the top of an existing `AGENTS.md` the first time (a later run updates it where it is) and the `@AGENTS.md` line at the end of an existing `CLAUDE.md`, and creates either file when there is none. When the two are one file through a symlink, it adds no import. A repo set up by an earlier echtpy keeps its old block in `CLAUDE.md`, so Claude Code sees the block twice: delete the old block, from `<!-- echtpy:start -->` to `<!-- echtpy:end -->`, by hand.
-
-Your project's store holds your real Claude Code history. `echtpy init` git-ignores it. Keep it that way: see the privacy section below.
+`echtpy init` puts the block at the top of an existing `AGENTS.md` the first time (a later run updates it where it is) and the `@AGENTS.md` line at the end of an existing `CLAUDE.md`, and creates either file when there is none. The rest is in [Commands, in full](EVALUATION.md#commands-in-full).
 
 ## The demo, and how it was recorded
 
-The demo is a small invoice-totals app, `tally`, that Claude Code (version 2.1.336, model Opus 5.5) built in a clean container: a fresh Debian image, a new user, an empty Claude Code configuration directory, and no access to this machine's files. It was recorded with `demo/record/record.sh` on 2026-12-04 from 02:15 to 02:18 UTC, and cost $0.94 by Claude Code's own count.
-
-`demo/record/session.sh` stores the staged call, makes the two tasks, then plays six prompts in four sessions: build the app with a `--csv` flag, round totals per currency, make yen work after the app fails on it, and add a `--currency` option. The third session ran `echtpy why error` before it changed anything, quoted Dana's sentence, and then added yen as its prompt said. Everything it needs, from the app's history to the comparison's grades, is committed under `demo/`. The prompt-by-prompt list and what the published transcripts leave out are in [EVALUATION.md](EVALUATION.md#the-demo-and-how-it-was-recorded).
+The demo is a small invoice-totals app, `tally`, that Claude Code (version 2.1.336, model Opus 5.5) built in a clean container: a fresh Debian image, a new user, an empty Claude Code configuration directory, and no access to this machine's files. The third session ran `echtpy why error` before it changed anything, quoted Dana's sentence, and then added yen as its prompt said. The script, the prompt-by-prompt list, the cost and what the published transcripts leave out are in [EVALUATION.md](EVALUATION.md#the-demo-and-how-it-was-recorded).
 
 ## Privacy, and the gate
 
 Real Claude Code history cannot be published. Besides secrets that pass through a session, every transcript carries the user's own instruction files. So:
 
-- A project's store and log are git-ignored by `echtpy init`, also where `--store` and `--log` put them elsewhere inside the repo. `init` warns about files in them that git tracks or does not ignore. Only committed `.gitignore` rules count, not `.git/info/exclude`, and a store or log at the repo root is refused.
+- A project's store and log are git-ignored by `echtpy init`, also where `--store` and `--log` put them elsewhere inside the repo.
 - `echtpy ask` and `echtpy eval --live` are the only commands that call a model. They send Anthropic the rows their queries return (at most 50 rows and 4,000 characters per query), and these can be prompts, commits, errors, log records and meeting sentences. Every other command runs on your machine, but what `echtpy why` prints goes into the context of the agent that runs it.
 - The only history in this repository is the demo, recorded under a clean configuration.
 - `echtpy gate` reads everything that would be published and fails on what should not be there.
 
-The gate reads text files, every cell of every Parquet file, every property in a Relate file, every object in a git bundle, and the raw bytes of anything else. It was shown to fail on a planted key before it was trusted. Its rules and that test are in [EVALUATION.md](EVALUATION.md#the-privacy-gate-rule-by-rule).
-
-On the committed demo it finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`. What it reads there, and what it flags when run on the whole repository, are in [EVALUATION.md](EVALUATION.md#the-gate-on-the-committed-demo).
+On the committed demo it finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`. The gate is a net, not a proof: what it reads, its rules and the test that showed it fail are in [The privacy gate, rule by rule](EVALUATION.md#the-privacy-gate-rule-by-rule).
 
 ## Limits
 
 The ones to know before trusting an answer. The full list is in [EVALUATION.md](EVALUATION.md#limits).
 
-- **A tie can be missing.** A commit that no rule ties to exactly one session stays untied: 59%, 84% and 54% were tied on three real projects (measured before the 2026-12-05 fixes), and 4 of 6 in the demo.
-- **The case for the graph is not speed or reach.** On `why`, the tables give the same answers as the graph in about the same time, and three deeper walks measured on a real project before building did not hold up. The graph is the path made explicit: one pattern where the tables need several joins.
-- **Rule 3 is the weakest, and the other two are not certain.** Rule 3 checks who wrote a commit, not where it was made, so a trusted author's commit made elsewhere and fetched later is still tied when one session's long shell call covers its times. Rule 2 checks neither where the `git commit` ran nor whether it succeeded, and rule 1 matches a printed 7-character hash with no check of the time.
-- **The exact edit is best effort.** Files written by shell commands have no exact edit, and on three real projects it was found for 1, 7 and 1 of 30 random lines (measured before the 2026-12-05 fixes).
+- **A tie can be missing.** On three real projects 59%, 84% and 54% of commits were tied (measured before the 2026-12-05 fixes); in the demo, 4 of 6.
+- **The case for the graph is not speed or reach.** The graph is the path made explicit: one pattern where the tables need several joins.
+- **Rule 3 is the weakest, and the other two are not certain.** Rule 3 checks who wrote a commit, not where; rule 2 neither where `git commit` ran nor whether it succeeded; rule 1 not the time.
+- **The exact edit is best effort.** Files written by shell commands have none; on three real projects it was found for 1, 7 and 1 of 30 random lines (measured before the 2026-12-05 fixes).
 - **A session kept from outside the repo is kept whole**, with its prompts and tool calls about other projects, one more reason never to share or commit a store.
 - **A session is matched by the folder it ran in.** One recorded where another project lived then, at a path that is this repo or a live worktree of it now, is read as this repo's.
 - **Git keeps whole seconds**, so an edit or a prompt in a commit's second counts as before the commit, also when it really came just after it.
 - **A task is tied to work only by its id**, in the commit message or in a prompt of the session sent before the commit. Nothing reads the meeting to find tasks.
-- **Tasks and meetings live in `.echtpy-log/`.** A checkout that does not have that folder, such as a cloud agent's fresh clone, has no tasks or meetings, because git ignores the folder.
-- **The hook is Python only.** An app in another language writes `errors.jsonl` and `logs.jsonl` itself, in the format under [Other languages](#other-languages). `why` for lines, commits and text works for any language.
-- **A log record is what a handler emitted.** A custom `handle`, a redaction in a formatter, a `QueueHandler` and a `MemoryHandler` each change what is kept or where it falls in the order, as the [full list](EVALUATION.md#limits) says. The committed demo holds no log records, so log records are measured on generated data only (see EVALUATION.md).
+- **Tasks and meetings live in `.echtpy-log/`**, which git ignores, so a fresh clone, such as a cloud agent's, has none.
+- **The hook is Python only.** An app in another language writes `errors.jsonl` and `logs.jsonl` itself, in the format under [Other languages](#other-languages).
+- **A log record is what a handler emitted.** A custom `handle`, a redaction in a formatter, a `QueueHandler` and a `MemoryHandler` each change what is kept or where it falls in the order.
 - **Claude Code only.** The transcript format is Claude Code's, and it is not a documented, stable format. Tested with Claude Code 2.1.334 and 2.1.336.
 - **Linux and macOS only.** It has not been run on Windows: ingest's lock and the query worker's pipe handling are Unix only, so it fails there at start.
 - **The gate is a net, not a proof.** It does not find a secret that is split across lines, encoded or compressed inside a file it reads as text.
@@ -319,6 +307,6 @@ uv sync
 uv run pytest -q      # no key needed
 ```
 
-On 2026-12-03 the repository was cloned into two clean Linux containers, Debian on arm64 and the Codespaces base image on amd64, and run with no model key. In the Codespaces image the setup script, every command then listed under "Try it" (for the demo of that day; the list for today's demo is under [Check it yourself, with no key](EVALUATION.md#check-it-yourself-with-no-key)) and the whole test suite ran, and all were correct. Those runs have not been repeated with the 178 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
+On 2026-12-03 the repository was cloned into two clean Linux containers and run with no model key. Those runs have not been repeated with the 178 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
 
 Python 3.13, `relate-db` 1.5.0 (the Relate command line is pinned to the same version: an older one cannot read a newer store), DuckDB 2.x. `PLAN.md` is the design and what was measured before building.
