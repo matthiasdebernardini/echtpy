@@ -519,7 +519,7 @@ Before it was trusted, the gate was shown to fail: a key-shaped string planted i
 
 Until 2026-12-05 this paragraph stood in the README's privacy section. It is copied here word for word.
 
-On the committed demo the gate reads 244 files: 11,755 lines of text, 9,844 Parquet cells, 273 graph values and 42 git objects. The 160 files of the comparison's trials are among them. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`. The gate is meant for what gets published, such as the demo. Run on the whole repository, it also flags its own test fixtures, the examples in its own rules, and the home folder named in the devcontainer's settings.
+On the committed demo the gate reads 244 files: 11,756 lines of text, 9,844 Parquet cells, 273 graph values and 42 git objects. The 160 files of the comparison's trials are among them. It finds nothing. Run it yourself with any stand-in secret: `ECHTPY_CHECK=any-value-of-20-characters-or-more uv run echtpy gate demo --secret-env ECHTPY_CHECK`. The gate is meant for what gets published, such as the demo. Run on the whole repository, it also flags its own test fixtures, the examples in its own rules, and the home folder named in the devcontainer's settings.
 
 ## Limits
 
