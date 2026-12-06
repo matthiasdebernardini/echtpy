@@ -265,13 +265,18 @@ class RepoIndex:
                 self._commits.setdefault(h[:7], []).append(h)
         return any(h.startswith(short) for h in self._commits.get(short[:7], ()))
 
+    def top(self) -> str:
+        """The live repo's own top level, as a real path."""
+        return os.path.realpath(next(iter(_git(self.repo, "rev-parse", "--show-toplevel")), self.repo))
+
     def worktrees(self) -> set[str]:
-        """The linked worktrees git lists. The first entry is always the main worktree, at the
-        live repo path, which differs from recorded_root when the history was recorded elsewhere."""
+        """The other worktrees git lists: the main one too when the repo is a linked worktree,
+        as git lists the main worktree first wherever it is asked from."""
         if self._worktrees is None:
-            listed = [line[len("worktree "):] for line in _git(self.repo, "worktree", "list", "--porcelain")
-                      if line.startswith("worktree ")]
-            self._worktrees = {os.path.normpath(w) for w in listed[1:]}
+            top = self.top()
+            listed = (os.path.normpath(line[len("worktree "):])
+                      for line in _git(self.repo, "worktree", "list", "--porcelain") if line.startswith("worktree "))
+            self._worktrees = {w for w in listed if os.path.realpath(w) != top}
         return self._worktrees
 
 
@@ -284,6 +289,14 @@ class PathMap:
         self.parent = os.path.dirname(self.root).rstrip("/")
         self.name = os.path.basename(self.root)
         self.index = index
+        self._worktrees: set[str] | None = None
+
+    def worktrees(self) -> set[str]:
+        """The worktrees git lists, besides the repo's own. They are this machine's: they count only
+        when the transcripts were recorded at the live repo, not for a history recorded elsewhere."""
+        if self._worktrees is None:
+            self._worktrees = self.index.worktrees() if self.index.top() == self.root else set()
+        return self._worktrees
 
     def normalise(self, path: str, cwd: str | None) -> str:
         p = path if os.path.isabs(path) else os.path.join(cwd or self.root, path)
@@ -320,7 +333,7 @@ class PathMap:
         sibling directory named like the repo, if it is in proven, the siblings where the
         session's own git commit printed a commit of this repo. A folder that only holds a
         worktree is not a checkout."""
-        listed = [w for w in self.index.worktrees() if p == w or p.startswith(w + "/")]
+        listed = [w for w in self.worktrees() if p == w or p.startswith(w + "/")]
         if listed:
             return max(listed, key=len)
         sib = self.sibling(p)
@@ -330,13 +343,14 @@ class PathMap:
         if not path:
             return None
         p = self.normalise(path, cwd)
-        if p.startswith(self.root + "/"):
-            return p[len(self.root) + 1:]
         root = self.checkout(p, proven)
+        # The innermost checkout wins: a worktree inside the repo, or the repo inside one.
+        if self.inside(p) and (root is None or len(root) < len(self.root)):
+            root = self.root
         if root is None or p == root:
             return None
         rest = p[len(root) + 1:]
-        if root in self.index.worktrees():  # a whole checkout, as the repo root is
+        if root == self.root or root in self.worktrees():  # a whole checkout
             return rest
         # A proven sibling may be a folder that held the worktree, one level up.
         known = self.index.paths()
@@ -426,7 +440,7 @@ def _names_path(path: Path, full: bytes) -> bool:
 
 
 def _place(path: Path, paths: PathMap, needles: tuple[bytes, ...],
-           full: bytes) -> tuple[str, str | None, bool] | None:
+           names: tuple[bytes, ...]) -> tuple[str, str | None, bool] | None:
     """Where a session file worked, as (start time, origin, entered), or None.
 
     origin is None when the first cwd is inside recorded_root, else that first cwd.
@@ -436,10 +450,10 @@ def _place(path: Path, paths: PathMap, needles: tuple[bytes, ...],
     (A sibling proven a checkout by the session's own commit needs no entering: that
     commit is evidence on its own.) A session that never entered is still a candidate when
     its cwd was in a sibling, when it started above the repo, in a directory the repo lies
-    inside, or when its file holds full, the repo's absolute path, as a whole path
-    (_names_path), not as the start of a longer-named neighbour's: from above, beside or
-    anywhere else it can edit and commit the repo by a path ("cd /home/dev/app && git
-    commit", "cd app && git commit") without its cwd entering it.
+    inside, or when its file holds one of names, the absolute paths of the repo and of the
+    worktrees git lists, as a whole path (_names_path), not as the start of a longer-named
+    neighbour's: from above, beside or anywhere else it can edit and commit the repo by a
+    path ("cd /home/dev/app && git commit", "cd app && git commit") without its cwd entering it.
 
     load() keeps a session that started outside recorded_root only when belongs() finds
     evidence: passing through the repo, working beside it or naming it is not working on it.
@@ -471,7 +485,7 @@ def _place(path: Path, paths: PathMap, needles: tuple[bytes, ...],
             beside = beside or paths.sibling(cwd) is not None
     if start is None:
         return None
-    return (start, origin, False) if beside or above or _names_path(path, full) else None
+    return (start, origin, False) if beside or above or any(_names_path(path, n) for n in names) else None
 
 
 def candidates(project: Project, paths: PathMap) -> list[tuple[Path, str | None, bool]]:
@@ -495,10 +509,11 @@ def candidates(project: Project, paths: PathMap) -> list[tuple[Path, str | None,
     name = enc(paths.name)
     above = {folder_name(a) for a in paths.ancestors()}
     # A listed worktree not named like the repo holds neither: its own path is a needle too.
-    extra = tuple(e for e in (enc(w) for w in sorted(paths.index.worktrees())) if not e.startswith(full))
+    worktrees = tuple(enc(w) for w in sorted(paths.worktrees()))
+    extra = tuple(e for e in worktrees if not e.startswith(full))
     found = []
     for f in project.transcripts.glob("*/*.jsonl"):
-        place = _place(f, paths, ((name if f.parent.name in above else full),) + extra, full)
+        place = _place(f, paths, ((name if f.parent.name in above else full),) + extra, (full,) + worktrees)
         if place is not None:
             found.append((place[0], str(f), f, place[1], place[2]))
     # Oldest first, so a resumed session's copies of earlier records are the ones skipped.

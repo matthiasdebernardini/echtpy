@@ -320,6 +320,74 @@ def test_listed_sibling_worktree_is_mapped(repo, cc, tmp_path):
     assert rows(con, "SELECT in_repo FROM tool_calls WHERE tool_name = 'Bash'") == [(True,)]
 
 
+def test_ingest_from_a_linked_worktree_keeps_the_main_checkout(repo, cc, tmp_path):
+    # git lists the main worktree first, also when asked from a linked one.
+    wt = f"{repo}-feature"
+    git(repo, "worktree", "add", "-q", "-b", "feature", wt)
+    t = Transcript(sid(1), str(repo))
+    t.prompt("work in the main checkout")
+    t.tool("Edit", {"file_path": f"{repo}/src/total.py", "old_string": "1", "new_string": "2"}, "ok",
+           tool_use_result=edit_result(f"{repo}/src/total.py"))
+    t.write(cc)
+    con = load(wt, cc, tmp_path, root=wt)
+    assert rows(con, "SELECT session_id FROM sessions") == [(sid(1),)]
+    assert rows(con, "SELECT rel_path FROM file_touches") == [("src/total.py",)]
+    assert rows(con, "SELECT in_repo FROM tool_calls") == [(True,)]
+
+
+def test_live_worktrees_do_not_count_for_history_recorded_elsewhere(repo, cc, tmp_path):
+    wt = f"{repo}-feature"
+    git(repo, "worktree", "add", "-q", "-b", "feature", wt)
+    live = Transcript(sid(1), wt)
+    live.prompt("work in a worktree on this machine")
+    live.tool("Edit", {"file_path": f"{wt}/src/total.py", "old_string": "1", "new_string": "2"}, "ok",
+              tool_use_result=edit_result(f"{wt}/src/total.py"))
+    live.write(cc)
+    recorded = Transcript(sid(2), ROOT)
+    recorded.prompt("work in the recorded repo")
+    recorded.write(cc)
+    con = load(repo, cc, tmp_path)
+    assert rows(con, "SELECT session_id FROM sessions") == [(sid(2),)]
+
+
+def test_a_worktree_inside_the_repo_maps_from_its_own_root(repo, cc, tmp_path):
+    # Not under .worktrees/ or .claude/worktrees/, so only git's list knows it is a checkout.
+    wt = f"{repo}/checkouts/fix"
+    git(repo, "worktree", "add", "-q", "-b", "fix", wt)
+    t = Transcript(sid(1), wt)
+    t.prompt("fix totals in the nested worktree")
+    t.tool("Edit", {"file_path": f"{wt}/src/total.py", "old_string": "1", "new_string": "2"}, "ok",
+           tool_use_result=edit_result(f"{wt}/src/total.py"))
+    t.write(cc)
+    m = Transcript(sid(2), str(repo))
+    m.prompt("fix totals in the main checkout")
+    m.tool("Edit", {"file_path": f"{repo}/src/total.py", "old_string": "1", "new_string": "2"}, "ok",
+           tool_use_result=edit_result(f"{repo}/src/total.py"))
+    m.write(cc)
+    want = [(sid(1), "src/total.py"), (sid(2), "src/total.py")]
+    con = load(repo, cc, tmp_path, root=str(repo))
+    assert rows(con, "SELECT session_id, rel_path FROM file_touches ORDER BY 1") == want
+    # From the nested worktree, the main checkout around it is the shorter match.
+    con = load(wt, cc, tmp_path, name="from-wt", root=wt)
+    assert rows(con, "SELECT session_id, rel_path FROM file_touches ORDER BY 1") == want
+
+
+def test_an_edit_by_path_into_a_worktree_named_otherwise_keeps_the_session(repo, cc, tmp_path):
+    wt, beside = str(tmp_path / "elsewhere"), f"{repo}-feature"
+    git(repo, "worktree", "add", "-q", "-b", "elsewhere", wt)
+    git(repo, "worktree", "add", "-q", "-b", "feature", beside)
+    for n, target in ((1, wt), (2, str(repo)), (3, beside)):
+        t = Transcript(sid(n), str(tmp_path / "unrelated"))
+        t.prompt("bump the total by its absolute path")
+        t.tool("Edit", {"file_path": f"{target}/src/total.py", "old_string": "1", "new_string": "2"}, "ok",
+               tool_use_result=edit_result(f"{target}/src/total.py"))
+        t.write(cc)
+    con = load(repo, cc, tmp_path, root=str(repo))
+    assert rows(con, "SELECT session_id, rel_path FROM file_touches ORDER BY 1") == [
+        (sid(1), "src/total.py"), (sid(2), "src/total.py"), (sid(3), "src/total.py")]
+    assert rows(con, "SELECT DISTINCT in_repo FROM tool_calls") == [(False,)]
+
+
 def test_malformed_records_are_skipped_and_counted(repo, cc, tmp_path, capsys):
     t = Transcript(sid(1), ROOT)
     good = t.prompt("a good prompt")
