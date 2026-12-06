@@ -31,7 +31,7 @@ def project(demo: Path) -> Project:
     """The demo as a project, unpacking its git history first so git blame works."""
     # Beside demo/, not inside it: demo/ then holds only what is published, which the gate reads.
     app = demo.parent / APP
-    if not app.exists():
+    if not app.exists() and not app.is_symlink():  # a broken link is refused below, not cloned onto
         subprocess.run(["git", "clone", "-q", str(demo / "app.bundle"), str(app)], check=True)
         # stderr, so the answer on stdout stays parseable with --json.
         print(f"echtpy: unpacked the demo's git history into {app}", file=sys.stderr)
@@ -46,14 +46,19 @@ def project(demo: Path) -> Project:
 
 
 def _is_bundle(app: Path, bundle: Path) -> bool:
-    """Whether app is its own git repo with HEAD at the bundle's HEAD.
+    """Whether app is its own git repo with HEAD at the bundle's HEAD and no commit the bundle lacks.
 
     An empty or non-git directory would make git walk up to the echtpy clone around it; an older clone
-    would answer from older history. Extra refs added inside app while HEAD stays put still pass."""
+    would answer from older history. Ingest reads every ref, so a commit on any other branch inside app
+    would go into the committed tables."""
     # -C, not cwd=: a plain file at app is refused by git instead of raising here.
     top = subprocess.run(["git", "-C", str(app), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if top.returncode != 0 or Path(top.stdout.strip()) != app.resolve():
         return False
     head = subprocess.run(["git", "-C", str(app), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     heads = subprocess.run(["git", "bundle", "list-heads", str(bundle)], capture_output=True, text=True).stdout
-    return f"{head} HEAD" in heads.splitlines()
+    if f"{head} HEAD" not in heads.splitlines():
+        return False
+    extra = subprocess.run(["git", "-C", str(app), "rev-list", "--all", "--not",
+                            *(line.split()[0] for line in heads.splitlines())], capture_output=True, text=True)
+    return extra.returncode == 0 and extra.stdout.strip() == ""

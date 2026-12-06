@@ -18,7 +18,7 @@ RUN mise install
 RUN curl -fsSL https://claude.ai/install.sh | bash
 
 # echtpy, from this checkout.
-COPY --chown=dev:dev pyproject.toml uv.lock .python-version /src/echtpy/
+COPY --chown=dev:dev pyproject.toml uv.lock .python-version LICENSE /src/echtpy/
 COPY --chown=dev:dev src /src/echtpy/src
 RUN uv tool install /src/echtpy
 

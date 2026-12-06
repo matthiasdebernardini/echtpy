@@ -129,14 +129,24 @@ def test_refuses_demo_and_gate(clone, capsys, args):
     assert not (root / "demo-app").exists()
 
 
-@pytest.mark.parametrize("case", ["empty", "stale"])
+@pytest.mark.parametrize("case", ["empty", "stale", "broken-link", "side-branch"])
 def test_refuses_a_demo_app_that_is_not_the_bundle(clone, capsys, case):
     _, root = clone
+    app = root / "demo-app"
     if case == "empty":
-        (root / "demo-app").mkdir()
+        app.mkdir()
+    elif case == "broken-link":
+        app.symlink_to(root / "gone")
     else:
         assert run(capsys, "demo")[0] == 0
-        git(root / "demo-app", "reset", "-q", "--hard", "HEAD~1")
+        if case == "stale":
+            git(app, "reset", "-q", "--hard", "HEAD~1")
+        else:
+            # HEAD stays at the bundle's, but ingest reads every ref and would publish this commit.
+            git(app, "-c", f"user.name={fixture.AUTHOR[0]}", "-c", f"user.email={fixture.AUTHOR[1]}",
+                "commit", "-q", "--allow-empty", "-m", "Not in the bundle", "--no-verify")
+            git(app, "update-ref", "refs/heads/side", "HEAD")
+            git(app, "reset", "-q", "--hard", "HEAD~1")
     store = root / "demo" / ".echtpy"
     before = {p: p.read_bytes() for p in store.rglob("*") if p.is_file()}
     err = user_error(capsys, "demo", "ingest", "--json")

@@ -434,6 +434,26 @@ def test_a_query_stopped_while_waiting_leaves_no_reply_behind(proj, monkeypatch,
         assert t.call("sql", {"query": "SELECT 2 AS a"}) == ('{"a": 2}', 1, False)
 
 
+@pytest.mark.parametrize("error", [BrokenPipeError(), KeyboardInterrupt()])
+def test_a_worker_stopped_while_it_is_set_up_is_ended(proj, monkeypatch, error):
+    # The first write tells a new worker what to open; if it fails, the next query's write
+    # would be read in its place.
+    dump, calls = ask.pickle.dump, []
+
+    def failing_once(obj, file):
+        calls.append(obj)
+        if len(calls) == 1:
+            raise error
+        return dump(obj, file)
+
+    with ask.Tools(proj, "log-only") as t:
+        monkeypatch.setattr(ask.pickle, "dump", failing_once)
+        with pytest.raises(type(error)):
+            t.call("sql", {"query": "SELECT 1 AS a"})
+        assert t.db.proc is None
+        assert t.call("sql", {"query": "SELECT 2 AS a"}) == ('{"a": 2}', 1, False)
+
+
 @pytest.mark.parametrize("query, name", [("SELECT 1 AS id, 2 AS id", "id"),
                                          ("SELECT count(*), count(*) FROM commits", "count_star()"),
                                          ("SELECT * FROM commits a JOIN commits b ON a.hash = b.hash", "hash")])

@@ -66,8 +66,9 @@ def run(project: Project) -> dict:
     project.store.mkdir(parents=True, exist_ok=True)
     # One ingest at a time per store; the lock is on the directory itself, so the store gains no file.
     lock = os.open(project.store, os.O_RDONLY)
-    fcntl.flock(lock, fcntl.LOCK_EX)
     try:
+        # Inside the try, so Ctrl-C while waiting for another ingest still closes the descriptor.
+        fcntl.flock(lock, fcntl.LOCK_EX)
         store.remove_stale_builds(project.store)
         build = store.new_build(project.store)
         con = store.open_staging(build)

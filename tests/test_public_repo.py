@@ -45,3 +45,17 @@ def test_no_tracked_file_points_at_private_paths():
         found += [f"{name}:{n}: {p}" for n, line in enumerate(text.splitlines(), 1)
                   for p in PRIVATE if p in line]
     assert found == []
+
+
+def test_recording_image_gets_the_license_files():
+    # The build backend refuses a license-files entry that matches no file, so the recording
+    # image's `uv tool install` fails unless the build context and the COPY both carry them.
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    allowed = {line[1:] for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+               if line.startswith("!")}
+    copied = {name for line in (ROOT / "demo/record/Dockerfile").read_text(encoding="utf-8").splitlines()
+              if line.startswith("COPY ") and line.split()[-1] == "/src/echtpy/"
+              for name in line.split()[1:-1] if not name.startswith("--")}
+    for name in project["license-files"]:
+        assert name in allowed, name
+        assert name in copied, name

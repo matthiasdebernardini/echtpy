@@ -185,10 +185,12 @@ class Worker:
         self.proc = None
 
     def query(self, query: str, limit: int | None = None) -> list[dict]:
-        if self.proc is None:
+        new = self.proc is None
+        if new:
             self.proc = subprocess.Popen([sys.executable, *WORKER], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            pickle.dump((self.kind, self.target, TIMEOUT_S), self.proc.stdin)
         try:
+            if new:  # inside the guard: a worker whose setup write failed would read the query as its setup
+                pickle.dump((self.kind, self.target, TIMEOUT_S), self.proc.stdin)
             try:
                 pickle.dump((query, limit), self.proc.stdin)
                 self.proc.stdin.flush()
