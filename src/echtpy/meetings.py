@@ -4,10 +4,14 @@
 fields; `tasks add` appends to <log>/tasks.jsonl. Both are exact, logged acts: nothing here is
 extracted by a model. Ingest reads both into the meetings, segments, tasks and task_refs tables.
 """
+import contextlib
+import fcntl
 import json
+import os
 import re
 import secrets
 import sys
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -84,7 +88,8 @@ def turns(raw: dict) -> list[dict]:
     speakers = raw.get("speakers") or []
     if not isinstance(speakers, list) or not all(isinstance(s, dict) for s in speakers):
         raise ValueError("speakers is not a list of objects")
-    names = {_int(s["number"]): _str(s.get("name")) for s in speakers}
+    names = {_int(s["number"]): _str(s.get("name")) for s in speakers
+             if "number" in s and s["number"] is not None}
     segments = raw["segments"]
     if not isinstance(segments, list) or not all(isinstance(s, dict) for s in segments):
         raise ValueError("segments is not a list of objects")
@@ -116,46 +121,77 @@ def kept(raw) -> dict:
     return {"id": _plain(raw["id"]), "title": _str(raw.get("title")), "datetime": when, "turns": turns(raw)}
 
 
+@contextlib.contextmanager
+def _log_lock(log: Path):
+    """Serialize meeting re-adds and task additions on the log directory itself, adding no file."""
+    log.mkdir(parents=True, exist_ok=True)
+    fd = os.open(log, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def add(project: Project, path: Path) -> tuple[dict, Path]:
     """Write the kept part of the transcript at path to <log>/meetings/<id>.json."""
     try:
         meeting = kept(json.loads(Path(path).read_text(encoding="utf-8")))
+        payload = (json.dumps(meeting, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
     except OSError as e:
         raise SystemExit(f"echtpy: cannot read {path}: {e.strerror}")
-    except BAD as e:
+    except (UnicodeEncodeError, *BAD) as e:
         raise SystemExit(f"echtpy: {path} is not a Superwhisper meeting transcript: {e}")
-    folder = project.log / MEETINGS_DIR
-    for other in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        if other.stem != meeting["id"] and other.stem[:PREFIX] == meeting["id"][:PREFIX]:
-            raise SystemExit(f"echtpy: meeting {meeting['id']} shares its first {PREFIX} characters with "
-                             f"meeting {other.stem}, so their segment ids would be the same; not added")
-    out = folder / f"{meeting['id']}.json"
-    # Segment ids are positions, so a re-add that changes or drops the text of a turn a task was
-    # made from would point that task at other words. Speaker and times may change.
-    cited: dict[str, list[str]] = {}
-    for t in read_tasks(project)[0]:
-        cited.setdefault(t["segment_id"], []).append(t["task_id"])
-    try:
-        old = read(out) if out.is_file() else None
-    except (OSError, *BAD) as e:
-        # Its turns are unknown, so a task citing any segment of this meeting could be moved to
-        # other words; the prefix check above means such a segment id is this meeting's alone.
+    with _log_lock(project.log):
+        folder = project.log / MEETINGS_DIR
+        for other in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+            if other.stem != meeting["id"] and other.stem[:PREFIX] == meeting["id"][:PREFIX]:
+                raise SystemExit(f"echtpy: meeting {meeting['id']} shares its first {PREFIX} characters with "
+                                 f"meeting {other.stem}, so their segment ids would be the same; not added")
+        out = folder / f"{meeting['id']}.json"
+        # Segment ids are positions, so a re-add that changes or drops the text of a turn a task was
+        # made from would point that task at other words. Speaker and times may change.
+        cited: dict[str, list[str]] = {}
+        for t in read_tasks(project)[0]:
+            cited.setdefault(t["segment_id"], []).append(t["task_id"])
         own = f"seg_{meeting['id'][:PREFIX]}"
-        ids = sorted(i for s, ts in cited.items() if s.rpartition("_")[0] == own for i in ts)
-        if ids:
-            raise SystemExit(f"echtpy: cannot read the kept {out} ({e}), and {', '.join(ids)} were made from "
-                             "its sentences; fix or remove that file first; not added")
-        old = None
-    if old:
-        new = {t["idx"]: t["text"] for t in meeting["turns"]}
-        changed = [segment_id(old["id"], t["idx"]) for t in old["turns"]
-                   if segment_id(old["id"], t["idx"]) in cited and new.get(t["idx"]) != t["text"]]
-        if changed:
-            ids = ", ".join(sorted(i for s in changed for i in cited[s]))
-            raise SystemExit(f"echtpy: meeting {meeting['id']} is already added, and this file changes or removes "
-                             f"{', '.join(changed)}, which {ids} were made from; not added")
-    folder.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(meeting, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        own_ids = sorted(i for s, ts in cited.items() if s.rpartition("_")[0] == own for i in ts)
+        if not out.is_file():
+            # The kept file is gone, so its turns are unknown: refuse while tasks cite this meeting.
+            if own_ids:
+                raise SystemExit(f"echtpy: the kept {out} is missing, and {', '.join(own_ids)} were made from "
+                                 "its sentences; restore it or remove those tasks first; not added")
+            old = None
+        else:
+            try:
+                old = read(out)
+            except (OSError, *BAD) as e:
+                # Its turns are unknown, so a task citing any segment of this meeting could be moved to
+                # other words; the prefix check above means such a segment id is this meeting's alone.
+                if own_ids:
+                    raise SystemExit(f"echtpy: cannot read the kept {out} ({e}), and {', '.join(own_ids)} were made "
+                                     "from its sentences; fix or remove that file first; not added")
+                old = None
+        if old:
+            new = {t["idx"]: t["text"] for t in meeting["turns"]}
+            changed = [segment_id(old["id"], t["idx"]) for t in old["turns"]
+                       if segment_id(old["id"], t["idx"]) in cited and new.get(t["idx"]) != t["text"]]
+            if changed:
+                ids = ", ".join(sorted(i for s in changed for i in cited[s]))
+                raise SystemExit(f"echtpy: meeting {meeting['id']} is already added, and this file changes or removes "
+                                 f"{', '.join(changed)}, which {ids} were made from; not added")
+        folder.mkdir(parents=True, exist_ok=True)
+        # Write aside and rename, so a failed write can never lose an earlier copy.
+        # Fixed short prefix keeps the temporary name within filesystem limits for long meeting ids,
+        # and .tmp avoids matching stored()'s *.json glob while the file is being written.
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".tmp", dir=folder)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, out)
+        except BaseException:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
     return meeting, out
 
 
@@ -223,7 +259,10 @@ def read_tasks(project: Project) -> tuple[list[dict], int]:
 def load(con: duckdb.DuckDBPyConnection, project: Project) -> None:
     """Fill meetings, segments and tasks from the log, then task_refs from the prompts and
     commits already loaded."""
-    for path, m in stored(project, warn=True):
+    # If hand-edited duplicate files share a meeting id, keep only the last-sorted one so extra
+    # turns from an earlier, longer duplicate do not survive in segments.
+    by_id = {m["id"]: (path, m) for path, m in stored(project, warn=True)}
+    for path, m in by_id.values():
         store.upsert(con, "meetings", [{"meeting_id": m["id"], "title": m["title"], "started_at": m["started_at"],
                                         "turns": len(m["turns"]), "source_file": f"{MEETINGS_DIR}/{path.name}"}])
         store.upsert(con, "segments", [
@@ -241,16 +280,19 @@ def add_task(project: Project, seg: str, title: str) -> str:
     """Append a task made from segment seg to tasks.jsonl and return its id."""
     if not title.strip():
         raise SystemExit("echtpy: give the task a title")
-    known = {segment_id(m["id"], t["idx"]) for _, m in stored(project) for t in m["turns"]}
-    if seg not in known:
-        raise SystemExit(f"echtpy: no segment {seg} in any meeting under {project.log / MEETINGS_DIR}; "
-                         "see echtpy meetings show")
-    task_id = f"task_{secrets.token_hex(4)}"
-    line = {"id": task_id, "ts": datetime.now(UTC).isoformat(timespec="seconds"), "title": title,
-            "segment_id": seg}
-    project.log.mkdir(parents=True, exist_ok=True)
-    with (project.log / TASKS_FILE).open("a", encoding="utf-8") as f:
-        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    with _log_lock(project.log):
+        # Match load()'s duplicate-meeting rule (last-sorted file wins per id), so a task cannot cite
+        # a turn that only exists in an earlier losing duplicate and would vanish on ingest.
+        by_id = {m["id"]: m for _, m in stored(project)}
+        known = {segment_id(m["id"], t["idx"]) for m in by_id.values() for t in m["turns"]}
+        if seg not in known:
+            raise SystemExit(f"echtpy: no segment {seg} in any meeting under {project.log / MEETINGS_DIR}; "
+                             "see echtpy meetings show")
+        task_id = f"task_{secrets.token_hex(4)}"
+        line = {"id": task_id, "ts": datetime.now(UTC).isoformat(timespec="seconds"), "title": title,
+                "segment_id": seg}
+        with (project.log / TASKS_FILE).open("a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
     return task_id
 
 

@@ -10,7 +10,7 @@ import relate
 
 import fixture
 from cc_records import Transcript, text_block, write_result
-from echtpy import cli, schema, why
+from echtpy import cli, meetings, schema, why
 
 S5 = "11111111-0000-4000-8000-000000000005"
 S6 = "11111111-0000-4000-8000-000000000006"
@@ -407,6 +407,56 @@ def test_a_turn_without_a_speaker_is_kept(fx, capsys):
     show = ok(fx, capsys, "meetings", "show", MEETING_ID).splitlines()
     assert show[1:3] == [f"{PREFIX}_1  [00:01] Unknown speaker: The export button",
                          f"{PREFIX}_2  [00:02] Unknown speaker: is broken on Safari."]
+
+
+def test_speaker_roster_entry_without_number_is_ignored():
+    raw = {**MEETING, "speakers": [{"name": "NoNumber"}, *MEETING["speakers"]]}
+    turns = meetings.turns(raw)
+    assert turns[0]["speaker"] == "Ana"
+
+
+def test_missing_kept_file_refuses_readd_when_tasks_cite_it(fx, capsys):
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    task_id = ok(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_1", "fix export").strip()
+    (fx.log / "meetings" / f"{MEETING_ID}.json").unlink()
+    changed = {**MEETING, "segments": [{"speaker": 0, "start": 1.0, "end": 2.0, "text": "Different words."}]}
+    err = user_error(fx, capsys, "meetings", "add", str(write_meeting(fx, changed, "changed.json")))
+    assert task_id in err and "missing" in err
+    assert not (fx.log / "meetings" / f"{MEETING_ID}.json").exists()
+
+
+def test_lone_surrogate_fails_cleanly_without_losing_previous_meeting(fx, capsys, tmp_path):
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    kept_path = fx.log / "meetings" / f"{MEETING_ID}.json"
+    before = kept_path.read_bytes()
+    bad_file = tmp_path / "surrogate.json"
+    # Raw JSON escape for a lone UTF-16 surrogate in the title.
+    bad_file.write_text(json.dumps(MEETING).replace("Kickoff", r"\ud800"), encoding="utf-8")
+    err = user_error(fx, capsys, "meetings", "add", str(bad_file))
+    assert "not a Superwhisper meeting transcript" in err
+    assert kept_path.read_bytes() == before
+
+
+def test_duplicate_meeting_files_drop_extra_turns_from_earlier_file(fx, capsys):
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    folder = fx.log / "meetings"
+    kept = json.loads((folder / f"{MEETING_ID}.json").read_text())
+    shorter = {**kept, "turns": kept["turns"][:1]}
+    (folder / "a_first.json").write_text(json.dumps(kept))
+    (folder / "z_last.json").write_text(json.dumps(shorter))
+    (folder / f"{MEETING_ID}.json").unlink()
+    # add_task follows the same last-sorted rule: a turn only in the losing file cannot be cited.
+    err = user_error(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_2", "dangling")
+    assert f"no segment {PREFIX}_2" in err
+    ok(fx, capsys, "ingest")
+    assert rows(fx, "SELECT turns FROM meetings") == [(1,)]
+    assert rows(fx, "SELECT idx FROM segments ORDER BY idx") == [(1,)]
+
+
+def test_long_legal_meeting_id_adds_cleanly(fx, capsys):
+    long_id = "m" * 245
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx, {**MEETING, "id": long_id}, "long.json")))
+    assert (fx.log / "meetings" / f"{long_id}.json").is_file()
 
 
 def test_an_empty_project_says_so(fx, capsys):
