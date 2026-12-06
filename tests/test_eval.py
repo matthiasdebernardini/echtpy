@@ -16,6 +16,7 @@ from test_demo import clone  # noqa: F401 (a fixture)
 
 QUESTIONS_FILE = Path(__file__).with_name("eval_questions.json")
 QUESTIONS = json.loads(QUESTIONS_FILE.read_text())
+TEXT = {q["id"]: q["question"] for q in QUESTIONS}
 TOOLSETS = list(ask.TOOLSETS)
 
 
@@ -59,11 +60,13 @@ def questions_file(tmp_path, *ids, extra=()) -> Path:
     return path
 
 
-def record(fx, question_id, toolset, started, answer, evidence=(), calls=(), duration_ms=2000) -> str:
+def record(fx, question_id, toolset, started, answer, evidence=(), calls=(), duration_ms=2000, question=None) -> str:
     """A finished run's raw record written by hand: one step per (tool, query, output) in
-    calls, then submit_answer. Every step costs 1,000 tokens in and 100 out."""
+    calls, then submit_answer. Every step costs 1,000 tokens in and 100 out. The run is asked
+    with the question's current text unless question gives other wording."""
     rid = secrets.token_hex(6)
-    lines = [{"type": "run", "run_id": rid, "question": "q", "model": ask.MODEL, "toolset": toolset, "max_steps": 8,
+    question = question if question is not None else TEXT.get(question_id, "q")
+    lines = [{"type": "run", "run_id": rid, "question": question, "model": ask.MODEL, "toolset": toolset, "max_steps": 8,
               "started_at": started} | ({"question_id": question_id} if question_id else {})]
     steps = [(name, {"query": query}, output) for name, query, output in calls]
     steps.append(("submit_answer", {"answer": answer, "evidence": list(evidence)}, "Answer recorded."))
@@ -110,6 +113,14 @@ def test_whole_tokens_ignoring_case(fx):
     assert not evaluate.appears("index.html", "web/index.htmlx")
 
 
+def test_a_truth_value_must_stand_alone():
+    for value, text in [("4", "-4"), ("4", "1.4"), ("tally/invoice.py", "other/tally/invoice.py"),
+                        ("tally/invoice.py", "tally/invoice.py.bak"), ("tally/invoice.py", "tally/invoice.py/x")]:
+        assert not evaluate.stands_alone(value, text), (value, text)
+    for value, text in [("4", "4."), ("4", "**4**"), ("tally/invoice.py", "`tally/invoice.py`,")]:
+        assert evaluate.stands_alone(value, text), (value, text)
+
+
 def test_grading(fx):
     c2, c4 = fx.commits["C2"], fx.commits["C4"]
     assert evaluate.grade(f"It was {c2}.", [c2], [])
@@ -123,6 +134,12 @@ def test_grading(fx):
     assert evaluate.grade("3 of them", ["3"], ["5"])
     assert not evaluate.grade("3 of 5", ["3"], ["5"])
     assert not evaluate.grade("13", ["3"], [])
+    assert not evaluate.grade("-4", ["4"], ["5"])                        # a truth value must stand alone
+    assert not evaluate.grade("other/tally/invoice.py", ["tally/invoice.py"], ["x"])
+    # A wrong value glued to the answer is still a hedge.
+    assert not evaluate.grade("3, or 4-5", ["3"], ["4", "5"])
+    assert not evaluate.grade("3 (or 3.5)", ["3"], ["5"])
+    assert not evaluate.grade("tally/invoice.py, or demo-app/tally/cli.py", ["tally/invoice.py"], ["tally/cli.py"])
 
 
 def test_the_question_file_on_the_fixture(fx, proj):
@@ -177,6 +194,28 @@ def test_latest_run_wins_and_other_runs_are_ignored(fx, capsys, tmp_path):
     assert len(rep["runs"]) == 2
 
 
+def test_a_run_for_other_wording_is_not_graded(fx, capsys, tmp_path):
+    """A run counts only if it was asked with the question's current text, and a newer run under
+    other wording or with no text does not hide an older one that was."""
+    c2 = fx.commits["C2"]
+    current = record(fx, "q01", "graph-first", "2026-12-10T10:00:00Z", "no idea")
+    record(fx, "q01", "graph-first", "2026-12-11T10:00:00Z", c2, question="old wording")
+    record(fx, "q05", "graph-first", "2026-12-10T10:00:00Z", "3", question="old wording")
+    # The newest run of all has no question text: it is not graded either.
+    no_text = fx.log / "asks" / f"{record(fx, 'q01', 'graph-first', '2026-12-12T10:00:00Z', c2)}.jsonl"
+    lines = no_text.read_text().splitlines()
+    head = json.loads(lines[0])
+    del head["question"]
+    no_text.write_text("\n".join([json.dumps(head), *lines[1:]]) + "\n")
+    ingest(fx, capsys)
+    rep = eval_json(capsys, fx, questions_file(tmp_path, "q01", "q05"))
+    gf = run_of(rep, "q01", "graph-first")
+    assert (gf["run_id"], gf["correct"]) == (current, False)
+    assert run_of(rep, "q05", "graph-first")["recorded"] is False
+    assert {k: rep["by_toolset"]["graph-first"][k] for k in ("recorded", "missing", "correct")} == \
+        {"recorded": 1, "missing": 1, "correct": 0}
+
+
 def test_not_recorded_counts_in_no_total(fx, capsys, tmp_path):
     record(fx, "q05", "graph-first", "2026-12-10T10:00:00Z", "3")
     record(fx, "q01", "graph-first", "2026-12-10T10:00:00Z", "no idea")
@@ -199,7 +238,7 @@ def test_not_recorded_counts_in_no_total(fx, capsys, tmp_path):
 def scripted_run(proj, question_id, toolset, *queries):
     """One run that makes the (tool, query) calls in one turn, then submits."""
     calls = [(f"tu_{secrets.token_hex(4)}", name, {"query": q}) for name, q in queries]
-    return ask.run(proj, "q", Script(tools(*calls), submit(f"tu_{secrets.token_hex(4)}")), toolset=toolset,
+    return ask.run(proj, TEXT[question_id], Script(tools(*calls), submit(f"tu_{secrets.token_hex(4)}")), toolset=toolset,
                    question_id=question_id)
 
 
@@ -221,7 +260,7 @@ def test_replay_finds_the_same_result(fx, proj, capsys, tmp_path):
 def test_replay_of_the_step_before_the_last(fx, proj, capsys, tmp_path):
     """The note the model got with its last tool result is not part of the query's result."""
     script = Script(tools(("tu_1", "sql", {"query": "SELECT count(*) AS n FROM commits"})), submit())
-    ask.run(proj, "q", script, toolset="log-only", question_id="q01", max_steps=2)
+    ask.run(proj, TEXT["q01"], script, toolset="log-only", question_id="q01", max_steps=2)
     assert script.requests[1]["messages"][-1]["content"][0]["content"].endswith(ask.LAST_STEP)
     ingest(fx, capsys)
     assert eval_json(capsys, fx, questions_file(tmp_path, "q01"))["replay"] == {"queries": 1, "same": 1, "same_error": 0}
@@ -351,7 +390,7 @@ def test_the_truth_with_one_more_candidate_is_wrong(fx, proj, capsys):
 def test_a_run_that_did_not_answer_shows_its_status(fx, proj, capsys, tmp_path):
     errors = [anthropic.InternalServerError("down", body=None, response=httpx2.Response(
         500, request=httpx2.Request("POST", "https://api.invalid/v1/messages"))) for _ in range(3)]
-    ask.run(proj, "q", Script(*errors), toolset="log-only", question_id="q05", sleep=lambda s: None)
+    ask.run(proj, TEXT["q05"], Script(*errors), toolset="log-only", question_id="q05", sleep=lambda s: None)
     record(fx, "q05", "graph-first", "2026-12-10T10:00:00Z", "3")
     ingest(fx, capsys)
     status, out, _ = run_cli(capsys, *fx.args(), "eval", str(questions_file(tmp_path, "q05")))

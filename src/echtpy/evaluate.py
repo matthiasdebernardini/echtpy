@@ -1,8 +1,9 @@
 """echtpy eval: the two toolsets of echtpy ask compared on questions with known answers.
 
 A run is graded by plain code every time results are shown, against the store as it is
-then; no grade is stored and no model judges. Without --live the latest recorded runs are
-graded and their queries run again, so the comparison needs no key.
+then; no grade is stored and no model judges. Without --live the latest recorded run of each
+question, as worded now, and toolset is graded and its queries run again, so the comparison
+needs no key.
 """
 import json
 import re
@@ -79,12 +80,20 @@ def appears(value: str, text: str) -> bool:
     return re.search(rf"(?<!\w){re.escape(value)}(?!\w)", text, re.IGNORECASE) is not None
 
 
+def stands_alone(value: str, text: str) -> bool:
+    """value stands in text with nothing glued to it: not "4" in "-4" or "1.4", nor a path
+    inside a longer path. A full stop that ends a sentence still parts it."""
+    return re.search(rf"(?<![\w./-]){re.escape(value)}(?![\w/-]|\.\w)", text, re.IGNORECASE) is not None
+
+
 def grade(answer: str | None, truth: list[str], wrong: list[str]) -> bool:
     """Whether the answer itself names every truth value and no wrong one. The evidence list is
     not graded: it rightly holds the ids on the way to the answer, which are often wrong values,
-    and an answer that only points at its evidence has not answered."""
+    and an answer that only points at its evidence has not answered. A truth value must stand
+    alone, and a wrong value counts wherever it appears as a token, so a hedge glued to the
+    answer ("4-5", "a/b.py") still fails."""
     text = answer or ""
-    return all(appears(v, text) for v in truth) and not any(appears(v, text) for v in wrong)
+    return all(stands_alone(v, text) for v in truth) and not any(appears(v, text) for v in wrong)
 
 
 def _rows(text: str) -> list[str]:
@@ -120,20 +129,24 @@ def _sum(xs: list) -> float | None:
 
 
 def report(project: Project, questions: list[dict]) -> dict:
-    """The latest recorded run per question and toolset, graded and replayed, with totals."""
+    """The latest recorded run per question, as worded now, and toolset, graded and replayed,
+    with totals."""
     expected = answers(project, questions)
     con = _open(project)
     try:
+        # The wording is part of the key, so a newer run asked in other words (or with no text)
+        # neither counts nor hides an older run of the question as it reads now.
         cur = con.execute(
             "SELECT * FROM ask_runs WHERE question_id IS NOT NULL QUALIFY row_number() OVER "
-            "(PARTITION BY question_id, toolset ORDER BY started_at DESC, run_id DESC) = 1")
+            "(PARTITION BY question_id, toolset, prompt ORDER BY started_at DESC, run_id DESC) = 1")
         cols = [d[0] for d in cur.description]
-        latest = {(r["question_id"], r["toolset"]): r for r in (dict(zip(cols, row)) for row in cur.fetchall())}
+        latest = {(r["question_id"], r["toolset"], r["prompt"]): r
+                  for r in (dict(zip(cols, row)) for row in cur.fetchall())}
         runs = []
         for q in questions:
             truth, wrong = expected[q["id"]]
             for toolset in ask.TOOLSETS:
-                r = latest.get((q["id"], toolset))
+                r = latest.get((q["id"], toolset, q["question"]))
                 row = {"question_id": q["id"], "kind": q["kind"], "toolset": toolset, "recorded": r is not None}
                 if r is not None:
                     calls = con.execute(
