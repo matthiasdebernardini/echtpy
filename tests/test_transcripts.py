@@ -372,6 +372,44 @@ def test_a_worktree_inside_the_repo_maps_from_its_own_root(repo, cc, tmp_path):
     assert rows(con, "SELECT session_id, rel_path FROM file_touches ORDER BY 1") == want
 
 
+def test_ingest_from_a_claude_code_worktree_keeps_its_sessions_and_the_main_checkout(repo, cc, tmp_path):
+    # normalise() strips the .claude/worktrees/<name> segment from every cwd, so this worktree's
+    # own session reads as the main checkout, which git lists from here.
+    wt = f"{repo}/.claude/worktrees/fix"
+    git(repo, "worktree", "add", "-q", "-b", "fix", wt)
+    for n, where in ((1, str(repo)), (2, wt)):
+        t = Transcript(sid(n), where)
+        t.prompt("fix totals")
+        t.tool("Edit", {"file_path": f"{where}/src/total.py", "old_string": "1", "new_string": "2"}, "ok",
+               tool_use_result=edit_result(f"{where}/src/total.py"))
+        t.write(cc)
+    con = load(wt, cc, tmp_path, root=wt)
+    assert rows(con, "SELECT session_id, rel_path FROM file_touches ORDER BY 1") == [
+        (sid(1), "src/total.py"), (sid(2), "src/total.py")]
+
+
+def test_a_listed_worktree_path_that_now_holds_another_project_is_not_a_checkout(repo, cc, tmp_path):
+    # Removed by hand, never pruned, so git still lists the path; another project lives there now.
+    wt = str(tmp_path / "scratch")
+    git(repo, "worktree", "add", "-q", "-b", "scratch", wt)
+    subprocess.run(["rm", "-rf", wt], check=True)
+    (tmp_path / "scratch").mkdir()
+    git(wt, "init", "-q")
+    t = Transcript(sid(1), wt)
+    t.prompt("a prompt of the other project")
+    t.tool("Edit", {"file_path": f"{wt}/notes.py", "old_string": "a", "new_string": "b"}, "ok",
+           tool_use_result=edit_result(f"{wt}/notes.py"))
+    t.write(cc)
+    # A worktree whose folder is gone, which git marks prunable, is no checkout either.
+    gone = str(tmp_path / "gone")
+    git(repo, "worktree", "add", "-q", "-b", "gone", gone)
+    subprocess.run(["rm", "-rf", gone], check=True)
+    con = load(repo, cc, tmp_path, root=str(repo))
+    assert rows(con, "SELECT session_id FROM sessions") == []
+    assert rows(con, "SELECT rel_path FROM file_touches") == []
+    assert transcripts.RepoIndex(repo).worktrees() == set()
+
+
 def test_an_edit_by_path_into_a_worktree_named_otherwise_keeps_the_session(repo, cc, tmp_path):
     wt, beside = str(tmp_path / "elsewhere"), f"{repo}-feature"
     git(repo, "worktree", "add", "-q", "-b", "elsewhere", wt)

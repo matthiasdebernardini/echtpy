@@ -269,14 +269,27 @@ class RepoIndex:
         """The live repo's own top level, as a real path."""
         return os.path.realpath(next(iter(_git(self.repo, "rev-parse", "--show-toplevel")), self.repo))
 
+    def common_dir(self, at: str) -> str | None:
+        """The git common dir of the checkout at `at`, as a real path, or None if it is none."""
+        out = _git(self.repo, "-C", at, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        return os.path.realpath(out[0]) if out else None
+
     def worktrees(self) -> set[str]:
         """The other worktrees git lists: the main one too when the repo is a linked worktree,
-        as git lists the main worktree first wherever it is asked from."""
+        as git lists the main worktree first wherever it is asked from. Git keeps listing a
+        worktree deleted by hand until it is pruned, and another project may live at that path
+        since, so a path counts only while git there still answers with this repo's common dir."""
         if self._worktrees is None:
-            top = self.top()
-            listed = (os.path.normpath(line[len("worktree "):])
-                      for line in _git(self.repo, "worktree", "list", "--porcelain") if line.startswith("worktree "))
-            self._worktrees = {w for w in listed if os.path.realpath(w) != top}
+            listed: dict[str, bool] = {}  # path -> whether git still finds its folder
+            for line in _git(self.repo, "worktree", "list", "--porcelain"):
+                if line.startswith("worktree "):
+                    last = os.path.normpath(line[len("worktree "):])
+                    listed[last] = True
+                elif line.startswith("prunable"):  # always follows its own worktree line
+                    listed[last] = False
+            top, common = self.top(), self.common_dir(str(self.repo))
+            self._worktrees = {w for w, live in listed.items()
+                               if live and os.path.realpath(w) != top and self.common_dir(w) == common}
         return self._worktrees
 
 
