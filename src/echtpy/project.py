@@ -43,11 +43,20 @@ def default_transcripts() -> Path:
     return Path(config) / "projects"
 
 
+def _toplevel_if_git(path: Path) -> Path:
+    resolved = path.resolve()
+    if not resolved.is_dir():
+        return resolved
+    out = subprocess.run(["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True)
+    return Path(out.stdout.strip()).resolve() if out.returncode == 0 and out.stdout.strip() else resolved
+
+
 def resolve(repo: str | Path | None = None, store: str | Path | None = None,
             log: str | Path | None = None, transcripts: str | Path | None = None,
             recorded_root: str | Path | None = None) -> Project:
     """Fill every path the caller left out with its default."""
-    repo_path = Path(repo).resolve() if repo else git_toplevel(Path.cwd())
+    repo_path = _toplevel_if_git(Path(repo)) if repo else git_toplevel(Path.cwd())
     return Project(
         repo=repo_path,
         store=Path(store).resolve() if store else repo_path / ".echtpy",

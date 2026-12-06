@@ -43,8 +43,8 @@ GIT_COMMIT = re.compile(rf"""git(?:\s+(?:-[Cc]\s*{SHELL_WORD}|--{SHELL_WORD}))*\
 # Shell words that move a commit command elsewhere than the call's cwd.
 CHDIR_WORDS = {"cd", "pushd", "popd"}
 GIT_ELSEWHERE = ("--git-dir", "--work-tree", "GIT_DIR", "GIT_WORK_TREE")
-# Worktrees made inside the repo; a path through one names the same repo file.
-WORKTREE_SEGMENT = re.compile(r"/(?:\.claude/worktrees|\.worktrees)/[^/]+(?=/|$)")
+# Worktrees made directly inside the repo; a path through one names the same repo file.
+IN_REPO_WORKTREE = re.compile(r"^/(?:\.claude/worktrees|\.worktrees)/[^/]+(?=/|$)")
 DATE_SUFFIX = re.compile(r"-\d{8}$")
 
 # USD per million tokens: (input, 5-minute cache write, 1-hour cache write, cache read, output).
@@ -289,7 +289,8 @@ class RepoIndex:
                     listed[last] = False
             top, common = self.top(), self.common_dir(str(self.repo))
             self._worktrees = {w for w, live in listed.items()
-                               if live and os.path.realpath(w) != top and self.common_dir(w) == common}
+                               if live and common is not None and os.path.realpath(w) != top
+                               and self.common_dir(w) == common}
         return self._worktrees
 
 
@@ -312,8 +313,11 @@ class PathMap:
         return self._worktrees
 
     def normalise(self, path: str, cwd: str | None) -> str:
-        p = path if os.path.isabs(path) else os.path.join(cwd or self.root, path)
-        return WORKTREE_SEGMENT.sub("", os.path.normpath(p))
+        p = os.path.normpath(path if os.path.isabs(path) else os.path.join(cwd or self.root, path))
+        prefix = self.root.rstrip("/") + "/"
+        if p.startswith(prefix):
+            return self.root.rstrip("/") + IN_REPO_WORKTREE.sub("", p[len(prefix) - 1:]) or "/"
+        return p
 
     def inside(self, p: str) -> bool:
         return p == self.root or p.startswith(self.root + "/")
@@ -488,7 +492,8 @@ def _place(path: Path, paths: PathMap, needles: tuple[bytes, ...],
                 continue
             cwd = paths.normalise(cwd, None)
             if start is None:
-                start = r.get("timestamp") or ""
+                raw_ts = r.get("timestamp")
+                start = raw_ts if isinstance(raw_ts, str) else ""
                 if paths.inside(cwd):
                     return start, None, True
                 origin = cwd

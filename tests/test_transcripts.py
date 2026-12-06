@@ -602,3 +602,54 @@ def test_contains_finds_a_needle_across_chunks(tmp_path):
 
 def test_commit_line_takes_a_sha256_id():
     assert transcripts.COMMIT_LINE.findall("[main " + "a" * 64 + "] subject") == ["a" * 64]
+
+
+def test_external_worktrees_segment_does_not_collapse_into_repo(repo, cc, tmp_path):
+    # A path under a different project's .worktrees/ ending with the repo's name must not collapse into repo.
+    other = f"{repo.parent}/.worktrees/other/{repo.name}"
+    t = Transcript(sid(1), other)
+    t.prompt("work in another project")
+    t.tool("Edit", {"file_path": f"{other}/secret.py", "old_string": "a", "new_string": "b"}, "ok",
+           tool_use_result=edit_result(f"{other}/secret.py"))
+    t.write(cc)
+    con = load(repo, cc, tmp_path, root=str(repo))
+    assert rows(con, "SELECT session_id FROM sessions") == []
+
+
+def test_external_listed_worktree_under_dot_worktrees_keeps_its_identity(repo, cc, tmp_path):
+    wt = str(tmp_path / "elsewhere" / ".worktrees" / "feat")
+    git(repo, "worktree", "add", "-q", "-b", "feat-ext", wt)
+    t = Transcript(sid(1), wt)
+    t.prompt("work in external .worktrees checkout")
+    t.tool("Edit", {"file_path": f"{wt}/src/total.py", "old_string": "1", "new_string": "2"}, "ok",
+           tool_use_result=edit_result(f"{wt}/src/total.py"))
+    t.write(cc)
+    con = load(repo, cc, tmp_path, root=str(repo))
+    assert rows(con, "SELECT session_id FROM sessions") == [(sid(1),)]
+    assert rows(con, "SELECT rel_path FROM file_touches") == [("src/total.py",)]
+
+
+def test_repo_subdirectory_resolves_to_toplevel_and_keeps_worktrees(repo, cc, tmp_path):
+    wt = f"{repo}-subdir-wt"
+    git(repo, "worktree", "add", "-q", "-b", "subdir-wt", wt)
+    t = Transcript(sid(1), wt)
+    t.prompt("work in linked worktree")
+    t.tool("Edit", {"file_path": f"{wt}/src/total.py", "old_string": "1", "new_string": "2"}, "ok",
+           tool_use_result=edit_result(f"{wt}/src/total.py"))
+    t.write(cc)
+    proj = project.resolve(repo=repo / "src", store=tmp_path / "sub-store", transcripts=cc)
+    assert proj.repo == repo.resolve()
+    con = load(repo / "src", cc, tmp_path, name="sub", root=None)
+    assert rows(con, "SELECT session_id FROM sessions") == [(sid(1),)]
+
+
+def test_numeric_timestamp_in_first_record_does_not_crash_candidate_sort(repo, cc, tmp_path):
+    t1 = Transcript(sid(1), ROOT)
+    t1.prompt("good timestamp")
+    t1.write(cc)
+    t2 = Transcript(sid(2), ROOT)
+    t2.prompt("numeric timestamp")
+    t2.records[0]["timestamp"] = 1234567890
+    t2.write(cc)
+    con = load(repo, cc, tmp_path)
+    assert rows(con, "SELECT session_id FROM sessions") == [(sid(1),)]
