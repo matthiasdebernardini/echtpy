@@ -38,6 +38,8 @@ MEETING = {
         {"text": "round wrong.", "start": 71, "end": 72.5, "speaker": 0},
     ],
 }
+SEG = {"text": "x", "start": 1, "end": 2, "speaker": 0}
+ONE_SEG = json.dumps({**MEETING, "segments": [SEG]})
 TURNS = [
     {"idx": 1, "speaker": "Ana", "start": 1.0, "end": 4.5, "text": "The export button is broken on Safari."},
     {"idx": 2, "speaker": "Ben", "start": 65.2, "end": 67.0, "text": "I will look at it."},
@@ -122,6 +124,11 @@ def test_add_keeps_only_the_allowlist_and_joins_turns(fx, capsys):
     {**MEETING, "segments": [{"text": "x", "start": 1, "end": 2, "speaker": True}]},
     {**MEETING, "segments": [{"text": None, "start": 1, "end": 2, "speaker": 0}]},
     {**MEETING, "speakers": "Ana"},
+    # An offset must be a number of seconds from 0 to one week: NaN, infinity, a negative, a
+    # float past BIGINT once in milliseconds, and an int too big for float() are refused.
+    *(ONE_SEG.replace('"start": 1', f'"start": {v}')
+      for v in ["Infinity", "NaN", "-Infinity", "1e400", "1e300", "-1", "1" + "0" * 400]),
+    ONE_SEG.replace('"end": 2', '"end": Infinity'),
 ])
 def test_a_bad_file_is_a_user_error(fx, capsys, change):
     path = fx.root / "bad.json"
@@ -131,12 +138,49 @@ def test_a_bad_file_is_a_user_error(fx, capsys, change):
     assert not (fx.log / "meetings").exists()
 
 
+def test_a_stored_meeting_with_a_bad_offset_is_skipped(fx, capsys):
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    turn = '{"idx": 1, "speaker": "A", "start": %s, "end": %s, "text": "Safari t"}'
+    for name, start, end in [("x", "Infinity", "1"), ("y", "1" + "0" * 400, "1"), ("z", "1", "NaN")]:
+        (fx.log / "meetings" / f"{name}.json").write_text(
+            f'{{"id": "{name}", "title": "t", "datetime": "2026-12-01T00:00:00Z", "turns": [{turn % (start, end)}]}}')
+    status, _, err = run(fx, capsys, "ingest")
+    assert status == 0
+    for name in "xyz":
+        assert f"echtpy: skipped meetings/{name}.json: not an offset" in err
+    assert "The export button is broken on Safari." in ok(fx, capsys, "why", "Safari")
+
+
 def test_segment_ids_that_would_collide_are_refused(fx, capsys):
     ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
     other = {**MEETING, "id": "mtg-2026-12-08-review"}
     err = user_error(fx, capsys, "meetings", "add", str(write_meeting(fx, other, "other.json")))
     assert "mtg-2026-12-01-kickoff" in err
     ok(fx, capsys, "meetings", "add", str(write_meeting(fx, {**MEETING, "id": "mtg2-2026"}, "other.json")))
+
+
+def test_re_adding_a_meeting_cannot_change_a_cited_sentence(fx, capsys):
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    task_id = ok(fx, capsys, "tasks", "add", "--from", f"{PREFIX}_4", "round totals right").strip()
+    stored = fx.log / "meetings" / f"{MEETING_ID}.json"
+    before = stored.read_bytes()
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx)))
+    # A new first turn moves every later one: turn 4 would become "Thanks.".
+    first = {"text": "Hi.", "start": 0, "end": 0.5, "speaker": 1}
+    err = user_error(fx, capsys, "meetings", "add",
+                     str(write_meeting(fx, {**MEETING, "segments": [first, *MEETING["segments"]]})))
+    assert task_id in err and f"{PREFIX}_4" in err
+    assert stored.read_bytes() == before
+    user_error(fx, capsys, "meetings", "add", str(write_meeting(fx, {**MEETING, "segments": MEETING["segments"][:-2]})))
+    assert stored.read_bytes() == before
+    # Naming a speaker, renaming the cited turn's speaker, or moving the times keeps the text.
+    named = {**MEETING, "speakers": [*MEETING["speakers"], {"number": 2, "name": "Cleo"}]}
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx, named)))
+    renamed = {**MEETING, "speakers": [{"number": 0, "name": "Anna"}, MEETING["speakers"][1]]}
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx, renamed)))
+    assert json.loads(stored.read_text())["turns"][3]["speaker"] == "Anna"
+    moved = [{**s, "start": s["start"] + 0.1, "end": s["end"] + 0.1} for s in MEETING["segments"]]
+    ok(fx, capsys, "meetings", "add", str(write_meeting(fx, {**MEETING, "segments": moved})))
 
 
 def test_tasks_add_and_its_refusal(fx, capsys):

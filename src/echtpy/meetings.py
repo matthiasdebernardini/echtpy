@@ -55,9 +55,16 @@ FROM task_refs x JOIN agent_runs u ON u.run_id = x.ref
             WHERE x.kind = 'run' AND {by_commit("epoch_ms(u.started_at)", "epoch_ms(c.committed_at)")}"""
 
 
-def _num(v) -> float:
+MAX_OFFSET_S = 7 * 86_400  # a turn's offset into its recording, in seconds: at most one week
+
+
+def _offset(v) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise ValueError(f"not a number: {v!r}")
+    # Compared before float(): a 400-digit int would raise OverflowError there. The comparison is
+    # also False for NaN and infinity, which would otherwise break the BIGINT cast in why.
+    if not 0 <= v <= MAX_OFFSET_S:
+        raise ValueError(f"not an offset from 0 to {MAX_OFFSET_S} seconds: {v!r}")
     return float(v)
 
 
@@ -85,7 +92,7 @@ def turns(raw: dict) -> list[dict]:
     last = None
     for s in segments:
         number, text = _int(s.get("speaker")), _str(s["text"])
-        start, end = _num(s["start"]), _num(s["end"])
+        start, end = _offset(s["start"]), _offset(s["end"])
         if text is None:
             raise ValueError("a segment needs its text")
         # last starts as None, so a segment with no speaker must not match it.
@@ -122,8 +129,25 @@ def add(project: Project, path: Path) -> tuple[dict, Path]:
         if other.stem != meeting["id"] and other.stem[:PREFIX] == meeting["id"][:PREFIX]:
             raise SystemExit(f"echtpy: meeting {meeting['id']} shares its first {PREFIX} characters with "
                              f"meeting {other.stem}, so their segment ids would be the same; not added")
-    folder.mkdir(parents=True, exist_ok=True)
     out = folder / f"{meeting['id']}.json"
+    # Segment ids are positions, so a re-add that changes or drops the text of a turn a task was
+    # made from would point that task at other words. Speaker and times may change.
+    try:
+        old = read(out) if out.is_file() else None
+    except (OSError, *BAD):
+        old = None  # unreadable: no task can resolve into it, so there is nothing to protect
+    if old:
+        cited: dict[str, list[str]] = {}
+        for t in read_tasks(project)[0]:
+            cited.setdefault(t["segment_id"], []).append(t["task_id"])
+        new = {t["idx"]: t["text"] for t in meeting["turns"]}
+        changed = [segment_id(old["id"], t["idx"]) for t in old["turns"]
+                   if segment_id(old["id"], t["idx"]) in cited and new.get(t["idx"]) != t["text"]]
+        if changed:
+            ids = ", ".join(sorted(i for s in changed for i in cited[s]))
+            raise SystemExit(f"echtpy: meeting {meeting['id']} is already added, and this file changes or removes "
+                             f"{', '.join(changed)}, which {ids} were made from; not added")
+    folder.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(meeting, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return meeting, out
 
@@ -136,7 +160,7 @@ def read(path: Path) -> dict:
     for i, t in enumerate(m["turns"], 1):
         if not isinstance(t, dict) or _int(t["idx"], 32) != i:
             raise ValueError(f"turn {i} is out of order")
-        _num(t["start"]), _num(t["end"])
+        _offset(t["start"]), _offset(t["end"])
         if _str(t["speaker"]) is None or _str(t["text"]) is None:
             raise ValueError(f"turn {i} has no speaker or text")
     return {"id": _plain(m["id"]), "title": _str(m.get("title")), "started_at": utc(_str(m["datetime"])),
