@@ -77,3 +77,17 @@ def test_sql_answers_errors_without_a_links_file(fx, capsys):
     for target in errors:
         a = answer(fx, capsys, target, "--sql")
         assert a == want[target] and a["kind"] == "error", target
+
+
+def test_errors_in_the_same_millisecond_newest_is_the_later_line(fx, capsys):
+    # Three errors in one millisecond, the last line's id neither the smallest nor the largest,
+    # so neither id order picks it by luck.
+    with (fx.log / "errors.jsonl").open("a") as f:
+        for id_ in ("err_00000000e1", "err_00000000ff", "err_00000000e7"):
+            f.write(json.dumps({"id": id_, "ts": "2026-12-09T10:00:00.123+00:00", "type": "ValueError",
+                                "message": f"tie {id_}", "sha": fx.commits["C5"], "dirty": False,
+                                "frames": []}) + "\n")
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    assert answer(fx, capsys, "error")["error"]["id"] == "err_00000000e7"
+    assert answer(fx, capsys, "error", "--sql")["error"]["id"] == "err_00000000e7"

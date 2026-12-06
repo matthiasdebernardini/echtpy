@@ -228,3 +228,17 @@ def test_the_committed_demo(tmp_path, monkeypatch, capsys):
     lines = demo().splitlines()
     assert lines[0] == "Line 101 of tally/invoice.py: 1 earlier version"
     assert lines[-2] == "  new in e5e94a1: it replaced nothing"
+
+
+# Git C-quotes these names in blame and diff headers; the last also ends a quoted diff header
+# with a tab, since it holds a space.
+@pytest.mark.parametrize("name", ["café.py", 'a"b.py', 'q "é.py'])
+def test_history_follows_quoted_file_names(fx, capsys, name):
+    commit(fx, {name: "v = 1\n"}, "add", datetime(2026, 12, 10, 9, 0, 0))
+    commit(fx, {name: "v = 2\n"}, "bump", datetime(2026, 12, 10, 10, 0, 0))
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+    a = history(fx, capsys, f"{name}:1")
+    assert [v["text"] for v in a["history"]] == ["v = 2", "v = 1"]
+    assert all(v["path"] == name for v in a["history"])
+    assert a["history_end"] == "new"

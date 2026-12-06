@@ -137,6 +137,39 @@ def test_commit_prefix(fx, capsys):
     assert answer(fx, capsys, h[:7].upper())["commit"]["hash"] == h
 
 
+def test_sha256_repo(tmp_path, monkeypatch, capsys):
+    # The fixture makes SHA-1 repos only: 64-character ids, and an uncommitted line blamed on 64 zeros.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "no-config"))
+    repo = tmp_path / "repo"
+    fixture._git(tmp_path, "init", "-q", "--object-format=sha256", "-b", "main", str(repo))
+    (repo / "app.py").write_text("a = 1\nb = 2\n")
+    fixture._git(repo, "add", "-A")
+    fixture._git(repo, "commit", "-q", "-m", "add app", when="2026-12-09T09:00:00+00:00")
+    with (repo / "app.py").open("a") as f:
+        f.write("c = 3\n")
+    (tmp_path / "transcripts").mkdir()
+    args = ["--repo", str(repo), "--store", str(tmp_path / "store"), "--log", str(tmp_path / "log"),
+            "--transcripts", str(tmp_path / "transcripts"), "--recorded-root", "/nowhere"]
+    cli.main([*args, "ingest", "--json"])
+    capsys.readouterr()
+    h = fixture._git(repo, "rev-parse", "HEAD")
+    assert len(h) == 64
+    for target, flags in [(h, []), (h[:50], []), ("app.py:3", []), ("app.py:3", ["--sql"]),
+                          ("app.py:3", ["--history"])]:
+        status = 0
+        try:
+            cli.main([*args, "why", target, "--json", *flags])
+        except SystemExit as e:
+            status = e.code
+        out = capsys.readouterr().out
+        assert status == 0, (target, flags)
+        a = json.loads(out)
+        if target == "app.py:3":
+            assert a["line"]["commit"] is None
+        else:
+            assert a["kind"] == "commit" and a["commit"]["hash"] == h
+
+
 def test_unknown_and_ambiguous_prefix(fx, capsys):
     proj = project.resolve(repo=fx.repo, store=fx.store, log=fx.log, transcripts=fx.transcripts,
                            recorded_root=fx.recorded_root)

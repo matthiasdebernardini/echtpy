@@ -9,6 +9,7 @@ the tables alone); blame, the text
 search, the log records, the exact edit, the answer's shape and its rendering are shared, so
 both engines give the same answer.
 """
+import codecs
 import json
 import mmap
 import os
@@ -27,7 +28,6 @@ import relate
 from echtpy import errors, logs, meetings, schema, store
 from echtpy.project import Project
 
-UNCOMMITTED = "0" * 40
 MIN_MATCH = 4    # non-space characters a line needs before matching it against edits means anything
 # A fragment of a line an edit wrote (its first or last line, or all of a one-line text) claims
 # the line only with this many non-space characters and at least half of the line's.
@@ -82,7 +82,9 @@ RETURN s.id AS session, s.date AS date, s.prompts AS prompts, r.index AS index, 
 # The newest error whose id starts with $prefix ("" for any), where it failed, the commit it
 # blames, and how many errors the prefix matches. The count comes first, once: as a COUNT
 # subquery in RETURN it ran for every matching error, and "why error" grew with the square
-# of the log.
+# of the log. Errors in the same millisecond go to the later line of errors.jsonl, as log records
+# do (LOG_FACTS_SQL), and as _newest_raw_error picks. Not seq: it counts within one launch and
+# pid only, and lines from older hooks have none. source_line is unique, so no other tie-break.
 ERROR_FACTS = """\
 MATCH (x:Error) WHERE x.id STARTS WITH $prefix
 WITH count(x) AS matches
@@ -90,8 +92,9 @@ MATCH (e:Error) WHERE e.id STARTS WITH $prefix
 OPTIONAL MATCH (e)-[a:AT]->(f:File)
 OPTIONAL MATCH (e)-[:BLAMES]->(c:Commit)
 RETURN e.id AS id, e.ms AS ms, e.type AS type, e.message AS message, e.sha AS sha, e.dirty AS dirty,
-  f.path AS file, a.line AS line, a.function AS function, c.hash AS blamed, matches
-ORDER BY ms DESC, id LIMIT 1"""
+  f.path AS file, a.line AS line, a.function AS function, c.hash AS blamed, matches,
+  e.source_line AS source_line
+ORDER BY ms DESC, source_line DESC LIMIT 1"""
 
 # The tasks a commit was for: the commit is FOR the task, or a run of the session that MADE it
 # CITES the task and started at or before the commit. A task is often named in one prompt and
@@ -187,7 +190,7 @@ SELECT e.error_id AS id, epoch_ms(e.occurred_at) AS ms, e.exc_type AS type, e.me
 FROM errors e
 LEFT JOIN commits c ON c.hash = e.blame_commit
 WHERE starts_with(e.error_id, $prefix)
-ORDER BY ms DESC, id LIMIT 1"""
+ORDER BY ms DESC, e.source_line DESC LIMIT 1"""
 
 # A task's sentence and meeting, as FROM and SAID hold them.
 TASK_SENTENCE_SQL = """\
@@ -526,6 +529,12 @@ def _git(project: Project, *args: str) -> subprocess.CompletedProcess:
                           text=True, errors="replace")
 
 
+def _unquote(s: str) -> str:
+    """A path as git prints it in blame and diff headers: C-quoted when it has non-ASCII bytes
+    (unless core.quotePath=false), a quote, a backslash or a control character."""
+    return codecs.escape_decode(s[1:-1].encode())[0].decode("utf-8", "replace") if s.startswith('"') else s
+
+
 def _tracked(project: Project, raw: str) -> tuple[str | None, str | None]:
     """raw as a path relative to the repo root, and what it is there.
 
@@ -713,7 +722,7 @@ def resolve(project: Project, target: str) -> dict:
             raise UserError(f"{m.group(1)} is not a file tracked by git")
         if state == "gone":
             raise UserError(f"{path} is in the git history but not in the working tree")
-    if re.fullmatch(r"[0-9a-fA-F]{4,40}", target):
+    if re.fullmatch(r"[0-9a-fA-F]{4,64}", target):
         hashes = _commit_matches(project, target)
         if len(hashes) == 1:
             return {"kind": "commit", "target": target, "hash": hashes[0]}
@@ -752,16 +761,16 @@ def _blame_at(project: Project, rev: str | None, path: str, line: int) -> dict:
         raise UserError(f"git blame failed on {path}:{line}: {out.stderr.strip()}")
     head, *rest = out.stdout.splitlines()
     h, number = head.split()[:2]
-    found = next((x[len("filename "):] for x in rest if x.startswith("filename ")), path)
+    found = next((_unquote(x[len("filename "):]) for x in rest if x.startswith("filename ")), path)
     text = next(x[1:] for x in rest if x.startswith("\t"))
-    return {"hash": None if h == UNCOMMITTED else h, "number": int(number), "path": found, "text": text}
+    # Git marks an uncommitted line with zeros at the repo's hash length: 40, or 64 for SHA-256.
+    return {"hash": h if h.strip("0") else None, "number": int(number), "path": found, "text": text}
 
 
 def _hunks(project: Project, commit_hash: str, path: str) -> tuple[str | None, list[dict]]:
     """The path path had in the commit's parent (None when the commit added it), and the
     commit's hunks in that file: {"old", "new", "removed": [text], "added": [text]}."""
-    out = _git(project, "-c", "core.quotePath=false", "diff-tree", "-p", "-U0", "-M", "--no-color", "--root",
-               commit_hash)
+    out = _git(project, "diff-tree", "-p", "-U0", "-M", "--no-color", "--root", commit_hash)
     old, hunks, ours, header = None, [], False, False
     for x in out.stdout.splitlines():
         if x.startswith("diff --git "):
@@ -769,9 +778,12 @@ def _hunks(project: Project, commit_hash: str, path: str) -> tuple[str | None, l
                 break
             old, hunks, header = None, [], True
         elif header and x.startswith("--- "):
-            old = None if x == "--- /dev/null" else x[len("--- a/"):].rstrip("\t")
+            # The tab first: a quoted name with a space ends in a quote and then a tab.
+            name = _unquote(x[4:].rstrip("\t"))
+            old = None if name == "/dev/null" else name[2:]  # drop "a/"
         elif header and x.startswith("+++ "):
-            ours = x[len("+++ b/"):].rstrip("\t") == path
+            name = _unquote(x[4:].rstrip("\t"))
+            ours = name != "/dev/null" and name[2:] == path  # drop "b/"
         elif x.startswith("@@ "):
             header = False
             m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", x)

@@ -33,7 +33,7 @@ FILE_TOOLS = {"Read": "read", "Edit": "edit", "MultiEdit": "edit", "NotebookEdit
 SPAWN_TOOLS = {"Agent", "Task", "Workflow"}
 SUMMARY_CHARS = 2000
 # "[main 3f2a9c1] subject", "[main (root-commit) 3f2a9c1] subject", "[detached HEAD 3f2a9c1] subject"
-COMMIT_LINE = re.compile(r"^\[[^\]\n]+ ([0-9a-f]{7,40})\] ", re.M)
+COMMIT_LINE = re.compile(r"^\[[^\]\n]+ ([0-9a-f]{7,64})\] ", re.M)
 # A shell word: unquoted characters and quoted strings, which may hold spaces.
 SHELL_WORD = r"""(?:"[^"]*"|'[^']*'|[^\s"'])+"""
 # "git commit", also with git's own options before it: "git -C app commit", "git -Capp commit",

@@ -492,3 +492,7 @@ def test_contains_finds_a_needle_across_chunks(tmp_path):
         assert transcripts._contains(f, (needle,))
     f.write_bytes(b"x" * (2 << 20))
     assert not transcripts._contains(f, (needle,))
+
+
+def test_commit_line_takes_a_sha256_id():
+    assert transcripts.COMMIT_LINE.findall("[main " + "a" * 64 + "] subject") == ["a" * 64]
