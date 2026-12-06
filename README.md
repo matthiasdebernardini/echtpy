@@ -196,8 +196,8 @@ Relate allows no reader beside a writer on a single file, so ingest rebuilds the
 | `echtpy ingest` | Rebuilds tables and links for the current project, safe to re-run |
 | `echtpy why <file:line \| commit \| error \| err_id \| log \| log_id \| task_id \| "text">` | Prints the walk, with ids and no model (`--json`, `--sql`, `--show-query`, `--history`) |
 | `echtpy init` | Writes the `AGENTS.md` block and the `@AGENTS.md` line, git-ignores the store and copies the hook into a Python or empty repo |
-| `echtpy meetings [add FILE \| show ID]` | Lists the meeting transcripts, adds one, or prints one turn by turn (`--json`) |
-| `echtpy tasks [add --from SEGMENT "title"]` | Lists tasks from the store, or makes one from a sentence (`--json`) |
+| `echtpy meetings [add FILE \| show ID]` | Lists the meeting transcripts (`--json`), adds one, or prints one turn by turn (`--json`) |
+| `echtpy tasks [add --from SEGMENT "title"]` | Lists tasks from the store (`--json`), or makes one from a sentence |
 | `echtpy ask "<question>"` | A small model loop with read-only tools over the store, which needs a [model key](#model-key) |
 | `echtpy eval [questions.json]` | Grades the recorded runs of two toolsets and replays their queries, with no key (`--live` runs them again) |
 | `echtpy gate PATH...` | Fails when files hold secrets or private data |
@@ -307,6 +307,6 @@ uv sync
 uv run pytest -q      # no key needed
 ```
 
-On 2026-12-03 the repository was cloned into two clean Linux containers and run with no model key. Those runs have not been repeated with the 329 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
+On 2026-12-03 the repository was cloned into two clean Linux containers and run with no model key. Those runs have not been repeated with the 357 tests added since or on the demo recorded since, and it has not been run in a real GitHub Codespace. The details and the test counts are in [EVALUATION.md](EVALUATION.md#tested-from-a-fresh-clone).
 
 Python 3.13, `relate-db` 1.5.0 (the Relate command line is pinned to the same version: an older one cannot read a newer store), DuckDB 2.x. `PLAN.md` is the design and what was measured before building.
