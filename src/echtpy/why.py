@@ -34,6 +34,7 @@ MIN_MATCH = 4    # non-space characters a line needs before matching it against 
 MIN_FRAGMENT = 12
 MAX_EDITS = 5
 MAX_FILES = 5
+MAX_BODY_LINES = 12  # lines of an untied commit's message body shown below the subject
 MAX_HITS = 5
 MAX_LOG_HITS = 2 # call sites whose log records a text target matched
 MAX_LOGS = 5     # log records shown before an error
@@ -455,7 +456,9 @@ def _via(by_commit: bool, by_prompt: bool) -> str:
 
 
 def _commit_tasks(rows: list[dict]) -> list[dict]:
-    rows = sorted(rows, key=lambda r: (r["ms"], r["id"]))
+    # The tasks the commit's own message names come first, so a session that cited older tasks
+    # in its prompts cannot push them out of the MAX_TASKS shown.
+    rows = sorted(rows, key=lambda r: (not r["by_commit"], r["ms"], r["id"]))
     return [{k: r[k] for k in TASK_FIELDS} | {"via": _via(r["by_commit"], r["by_prompt"])} for r in rows]
 
 
@@ -930,8 +933,13 @@ def _commit_part(src: Sources, facts: dict) -> dict:
                 "made_commit": r["id"] == by} for r in facts["runs"]]
     made_by = next(({"run_id": p["run_id"], "index": p["index"]} for p in prompts if p["made_commit"]), None)
     tasks = COMMIT_TASKS_BY_ENGINE[src.engine](src, c["hash"])
+    # The body is read only for a commit no session is tied to, where it is the one reason the store
+    # holds; "body" is null for a tied commit even when it has one, and for an empty body.
+    body = None if made else next((r["body"] for r in src.sql("SELECT body FROM commits WHERE hash = $hash",
+                                                              {"hash": c["hash"]})), None)
     return {
-        "commit": {"hash": c["hash"], "short": c["short"], "time": _iso(c["ms"]), "subject": c["subject"]},
+        "commit": {"hash": c["hash"], "short": c["short"], "time": _iso(c["ms"]), "subject": c["subject"],
+                   "body": body},
         "session": made and made["session"],
         "made": made and {"rule": made["rule"], "run_id": made["run_id"], "tool_call_id": made["tool_call_id"]},
         "prompts": prompts,
@@ -1207,8 +1215,12 @@ def answer(project: Project, target: str, engine: str = "cypher", history: bool 
 
 # ---- text output ----------------------------------------------------------------------------
 
+def _flat(text: str | None) -> str:
+    return " ".join((text or "").split())
+
+
 def _one_line(text: str | None) -> str:
-    s = " ".join((text or "").split())
+    s = _flat(text)
     return s if len(s) <= SHOWN else s[:SHOWN - 3] + "..."
 
 
@@ -1246,7 +1258,7 @@ def _hit_lines(h: dict) -> list[str]:
     if h["kind"] == "segment":
         s, m = h["segment"], h["meeting"]
         title = f"\"{m['title']}\"" if m["title"] else m["id"]
-        out = [f"  Segment {s['id']}  [{meetings.clock(s['start_s'])}] {s['speaker']}: \"{_one_line(s['text'])}\"  "
+        out = [f"  Segment {s['id']}  [{meetings.clock(s['start_s'])}] {s['speaker']}: \"{_flat(s['text'])}\"  "
                f"{_minute(h['time'])}",
                f"    in Meeting {title}  {m['date']}"]
         out += [f"    -> Task {t['id']}  \"{_one_line(t['title'])}\"" for t in h["tasks"][:MAX_TASKS]]
@@ -1273,7 +1285,7 @@ def _hit_lines(h: dict) -> list[str]:
     c, s = h["commit"], h["session"]
     out = [f"  Commit {c['short']}  \"{c['subject']}\"  {_minute(c['time'])}"]
     if s is None:
-        return out + ["    no session in the history made this commit"]
+        return out + ["    no session in the store is tied to this commit"]
     out.append(f"    <- {_session_line(s)}  (rule: {h['made']['rule']})")
     by = next((p for p in h["prompts"] if p["made_commit"]), None)
     if by:
@@ -1305,15 +1317,17 @@ def _meeting_line(t: dict) -> str:
     if m is None:
         return "  <- Meeting: the sentence is in no meeting in the store"
     title = f"\"{m['title']}\"" if m["title"] else m["id"]
+    # The client's sentence is never clipped: an exception at its end is often the requirement.
     return (f"  <- Meeting {title}  {m['date']}  [{meetings.clock(s['start_s'])}] {s['speaker']}: "
-            f"\"{_one_line(s['text'])}\"")
+            f"\"{_flat(s['text'])}\"")
 
 
 def _task_lines(tasks: list[dict]) -> list[str]:
     """The tasks under a commit's walk: a task line and its meeting line each, at most MAX_TASKS."""
     out = []
     for t in tasks[:MAX_TASKS]:
-        out += [f"  <- Task {t['id']}  \"{_one_line(t['title'])}\"", _meeting_line(t)]
+        cited = "  (cited in a prompt)" if t["via"] == "prompt" else ""
+        out += [f"  <- Task {t['id']}  \"{_one_line(t['title'])}\"{cited}", _meeting_line(t)]
     if len(tasks) > MAX_TASKS:
         out.append(f"  (and {_plural(len(tasks) - MAX_TASKS, 'more task')})")
     return out
@@ -1350,8 +1364,15 @@ def _commit_lines(a: dict, arrow: str) -> tuple[list[str], list[str], str]:
     tail = []
     ids = f"commit={c['hash']}"
     if s is None:
-        walk.append("     no session in the history made this commit")
+        walk.append("     no session in the store is tied to this commit")
         walk += _task_lines(a["tasks"])
+        # In the tail, not the walk, so the commit stays next to its tasks and --history shows none of it.
+        lines = [line for line in (c["body"] or "").splitlines() if line.strip()]
+        if lines:
+            tail.append("Commit message below the subject:")
+            tail += ["  " + line.rstrip() for line in lines[:MAX_BODY_LINES]]
+            if len(lines) > MAX_BODY_LINES:
+                tail.append(f"  ... and {len(lines) - MAX_BODY_LINES} more lines")
     else:
         walk.append(f"  <- Session {s['id'][:8]}  {s['date']}, {_plural(s['prompts'], 'prompt')}  "
                     f"(rule: {a['made']['rule']})")

@@ -114,7 +114,7 @@ def test_a_line_rewritten_twice_across_sessions(fx, capsys):
     assert lines[6] == f'  <- Commit {c3}  "show total"  2026-12-06 15:00 UTC'
     assert '  <- Prompt 1 of 2  "make the page show the total"' in lines
     assert lines[-5:] == ['  was  print("shop")', f'  <- Commit {c1}  "initial app"  2026-12-06 13:00 UTC',
-                          "     no session in the history made this commit", f"  new in {c1}: it replaced nothing",
+                          "     no session in the store is tied to this commit", f"  new in {c1}: it replaced nothing",
                           lines[-1]]
     assert lines[-1].startswith(f"ids: commit={fx.commits['C6']} session={S5} run={fx.runs['s5_prompt']}; ")
     assert lines[-1].endswith(f"; commit={fx.commits['C1']}")
@@ -143,7 +143,7 @@ def test_a_commit_no_session_made(fx, capsys):
     assert chain(fx, a) == [("C5", "README.md", 3, "A tiny shop.", None)]
     assert a["history"][0]["made"] is None and a["history"][0]["prompts"] == []
     _, out, _ = run(fx, capsys, "README.md:3", "--history")
-    assert "     no session in the history made this commit" in out.splitlines()
+    assert "     no session in the store is tied to this commit" in out.splitlines()
 
 
 def test_a_renamed_file(fx, capsys):

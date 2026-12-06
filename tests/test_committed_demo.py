@@ -102,6 +102,25 @@ def test_the_latest_error_reaches_the_clients_sentence_and_exact_edit(clone, cap
     assert "exact edit: found (Edit, tool call " in lines[7]
 
 
+def test_an_untied_commit_shows_its_message(clone, capsys):
+    status, out, _ = run(capsys, "demo", "why", "a9b5f88")
+    assert status == 0
+    lines = out.splitlines()
+    assert "     no session in the store is tied to this commit" in lines and "in the history made" not in out
+    at = lines.index("Commit message below the subject:")
+    assert lines[at + 1].startswith("  python3 -m tally invoices.json")
+    bodies = []
+    for engine in ([], ["--sql"]):
+        status, out, _ = run(capsys, "demo", "why", "a9b5f88", "--json", *engine)
+        assert status == 0
+        bodies.append(json.loads(out)["commit"]["body"])
+    assert bodies[0] == bodies[1] and bodies[0].startswith("python3 -m tally")
+    # The body is read only for untied commits, so the error's walk keeps the six queries README shows.
+    status, out, _ = run(capsys, "demo", "why", "error", "--show-query")
+    assert status == 0
+    assert sum(line.startswith("query (") for line in out.splitlines()) == 6
+
+
 def test_every_question_has_a_truth_and_no_truth_value_is_wrong(clone):
     questions = evaluate.load_questions(clone / "demo" / demo.QUESTIONS)
     expected = evaluate.answers(demo.project(clone / "demo"), questions)

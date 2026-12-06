@@ -86,7 +86,7 @@ def test_commits(fx, capsys):
         check_commit(fx, a, name)
         assert a["exact_edit"] is None
         _, out, _ = run(fx, capsys, h)
-        no_session = "no session in the history made this commit" in out
+        no_session = "no session in the store is tied to this commit" in out
         assert no_session == (fixture.EXPECTED_WHY_COMMITS[name] is None)
         assert out.splitlines()[-1].startswith(f"ids: commit={h}")
 

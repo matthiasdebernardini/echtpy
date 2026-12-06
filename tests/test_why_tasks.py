@@ -59,9 +59,12 @@ SENTENCES = {T1: '[00:03] Dana: "We bill in dollars and euros, two decimals each
              T3: '[01:10] Dana: "And the receipts need the date."'}
 
 
-def pair(task: str) -> list[str]:
+def pair(task: str, cited: str = "") -> list[str]:
     title = next(t for i, t, _ in TASKS if i == task)
-    return [f'  <- Task {task}  "{title}"', MEET + SENTENCES[task]]
+    return [f'  <- Task {task}  "{title}"{cited}', MEET + SENTENCES[task]]
+
+
+CITED = "  (cited in a prompt)"
 
 
 def commit(fx, rel: str, text: str, message: str, when: datetime) -> str:
@@ -161,11 +164,14 @@ def test_a_commit_whose_message_names_a_task(fx, capsys):
     assert a["session"] is None
     assert a["tasks"] == [{"id": T2, "title": "Fix the Safari export", "segment": sentence(2), "meeting": WEEKLY,
                            "via": "commit"}]
+    assert a["commit"]["body"] == f"For {T2}."
     c7 = fx.commits["C7"]
     assert both(fx, capsys, c7) == [
         f'Commit {c7[:7]}  "export fix"  2026-12-09 10:00 UTC',
-        "     no session in the history made this commit",
+        "     no session in the store is tied to this commit",
         *pair(T2),
+        "Commit message below the subject:",
+        f"  For {T2}.",
         "Files the commit changed: 1",
         "  notes/c7.txt",
         f"ids: commit={c7} task={T2}",
@@ -178,7 +184,7 @@ def test_a_prompt_that_names_a_task_whose_run_made_the_commit(fx, capsys):
     assert a["tasks"] == [{"id": T1, "title": "Round totals per currency", "segment": sentence(1), "meeting": WEEKLY,
                            "via": "prompt"}]
     lines = both(fx, capsys, fx.commits["C6"])
-    assert lines[2:5] == [f'  <- Prompt 1 of 1  "{PROMPT5}"', *pair(T1)]
+    assert lines[2:5] == [f'  <- Prompt 1 of 1  "{PROMPT5}"', *pair(T1, CITED)]
     assert lines[-1] == f"ids: commit={fx.commits['C6']} session={S5} run={fx.runs['s5']} task={T1}"
 
 
@@ -197,9 +203,11 @@ def test_four_tasks_show_three_and_a_count(fx, capsys):
     c9 = fx.commits["C9"]
     assert both(fx, capsys, c9) == [
         f'Commit {c9[:7]}  "tidy"  2026-12-09 12:00 UTC',
-        "     no session in the history made this commit",
+        "     no session in the store is tied to this commit",
         *pair(T1), *pair(T2), *pair(T3),
         "  (and 1 more task)",
+        "Commit message below the subject:",
+        f"  Tasks: {T1} {T2} {T3} {T4}",
         "Files the commit changed: 1",
         "  notes/c9.txt",
         f"ids: commit={c9} task={T1} task={T2} task={T3}",
@@ -216,7 +224,7 @@ def test_the_whole_walk_from_an_error_to_the_meeting_sentence(fx, capsys):
         f'  <- Commit {c6[:7]}  "round totals"  2026-12-09 09:00 UTC',
         f"  <- Session {S5[:8]}  2026-12-09, 1 prompt  (rule: hash_in_output)",
         f'  <- Prompt 1 of 1  "{PROMPT5}"',
-        f'  <- Task {T1}  "Round totals per currency"',
+        f'  <- Task {T1}  "Round totals per currency"{CITED}',
         '  <- Meeting "Weekly call with the shop"  2026-12-01  [00:03] Dana: '
         '"We bill in dollars and euros, two decimals each."',
         f"     exact edit: found (Write, tool call {fx.tool_calls['s5_write']}, prompt 1)",
@@ -250,7 +258,7 @@ def test_a_line_and_its_history_with_tasks(fx, capsys):
         f'  <- Commit {c6[:7]}  "round totals"  2026-12-09 09:00 UTC',
         f"  <- Session {S5[:8]}  2026-12-09, 1 prompt  (rule: hash_in_output)",
         f'  <- Prompt 1 of 1  "{PROMPT5}"',
-        *pair(T1),
+        *pair(T1, CITED),
         f"  new in {c6[:7]}: it replaced nothing",
         f"ids: commit={c8} session={S6} run={fx.runs['s6']} task={T3}; "
         f"commit={c6} session={S5} run={fx.runs['s5']} task={T1}",
@@ -289,7 +297,7 @@ def test_why_task_by_id_or_prefix(fx, capsys, target):
         f'    -> Commit {c6}  "round totals"  2026-12-09 09:00 UTC',
         "Commits made for it: 2, newest first",
         f'  Commit {c9}  "tidy"  2026-12-09 12:00 UTC',
-        "    no session in the history made this commit",
+        "    no session in the store is tied to this commit",
         f'  Commit {c6}  "round totals"  2026-12-09 09:00 UTC',
         f"    <- Session {S5[:8]}  2026-12-09, 1 prompt  (rule: hash_in_output)",
         f'    <- Prompt 1 of 1  "{PROMPT5}"',
@@ -378,7 +386,7 @@ def cited_earlier(fx, capsys) -> str:
     return c11
 
 
-T4_PAIR = [f'  <- Task {T4}  "Currency sign on totals"', MEET + '[01:20] Eli: "Totals should show the currency sign."']
+T4_PAIR = [f'  <- Task {T4}  "Currency sign on totals"{CITED}', MEET + '[01:20] Eli: "Totals should show the currency sign."']
 
 
 def test_a_task_cited_in_an_earlier_prompt_of_the_session_that_made_the_commit(fx, capsys):
@@ -454,6 +462,49 @@ def test_a_prompt_in_the_commits_second_counts_for_it(fx, capsys):
     for task, why_answer in ((T4, t4), (T2, t2)):
         assert ({(c["hash"], c["via"]) for c in listed[task]["commits"]}
                 == {(c["id"], c["via"]) for c in why_answer["made_for"]["commits"]})
+
+
+S10 = "11111111-0000-4000-8000-000000000010"
+T6 = "task_6f708192"
+LONG = ("Totals round to two decimals in every currency we bill in, and the receipt shows the currency code "
+        "beside the amount, unless the currency has no minor unit.")
+
+
+def test_the_commits_own_task_and_whole_sentence_come_first(fx, capsys):
+    """S10's prompts cite tasks 1 to 3; its last prompt makes C13, whose message names task 6, said
+    in a sentence longer than one shown line. Task 6 comes first and the sentence is shown whole."""
+    pricing = {"id": "pricing-2026-12-03", "datetime": "2026-12-03T16:00:00Z", "title": "Pricing call",
+               "speakers": [{"number": 0, "name": "Gus"}],
+               "segments": [{"text": LONG, "start": 5.0, "end": 15.0, "speaker": 0}]}
+    (fx.root / "pricing.json").write_text(json.dumps(pricing))
+    cli.main([*fx.args(), "meetings", "add", str(fx.root / "pricing.json")])
+    with (fx.log / "tasks.jsonl").open("a") as f:
+        f.write(json.dumps({"id": T6, "ts": "2026-12-09T08:05:00Z", "title": "Currency code on receipts",
+                            "segment_id": "seg_pricing-_1"}) + "\n")
+    r = fixture.RECORDED_ROOT
+    s10 = Transcript(S10, cwd=r, start=datetime(2026, 12, 9, 15, 0, 0))
+    for task in (T1, T2, T3):
+        s10.prompt(f"look at {task}")
+    s10.prompt("commit the receipt code")
+    s10.tool("Write", {"file_path": f"{r}/code.py", "content": SIGN}, "File created.",
+             tool_use_result=write_result(f"{r}/code.py", SIGN))
+    c13 = commit(fx, "code.py", SIGN, f"receipt code for {T6}", datetime(2026, 12, 9, 15, 0, 9))
+    s10.bash_commit(f"git commit -qm 'receipt code for {T6}'", c13[:7], "receipt code")
+    s10.write(fx.transcripts)
+    cli.main([*fx.args(), "ingest", "--json"])
+    capsys.readouterr()
+
+    a = answer(fx, capsys, c13)
+    assert [(t["id"], t["via"]) for t in a["tasks"]] == [(T6, "commit"), (T1, "prompt"), (T2, "prompt"),
+                                                         (T3, "prompt")]
+    lines = both(fx, capsys, c13)
+    meeting = f'  <- Meeting "Pricing call"  2026-12-03  [00:05] Gus: "{LONG}"'
+    assert lines[3:10] == [f'  <- Task {T6}  "Currency code on receipts"', meeting,
+                           *pair(T1, CITED), *pair(T2, CITED), "  (and 1 more task)"]
+    assert f"task={T6}" in lines[-1]
+    hit = both(fx, capsys, "no minor unit")
+    assert f'  Segment seg_pricing-_1  [00:05] Gus: "{LONG}"  2026-12-03 16:00 UTC' in hit
+    assert both(fx, capsys, T6)[1] == meeting
 
 
 SEG1_HIT = [f'  Segment {SEG}_1  [00:03] Dana: "We bill in dollars and euros, two decimals each."  2026-12-01 15:00 UTC',
