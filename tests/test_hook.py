@@ -797,6 +797,53 @@ def test_a_filter_that_returns_a_replacement_keeps_the_replacement_once(app, pyt
     assert kept(app, "message") == [("token <redacted>",)]
 
 
+QUEUED_REDACTION = '''\
+import logging
+import queue
+import sys
+from logging import handlers
+
+
+class Sink(logging.Handler):
+    # Prints the message itself and never runs a Formatter, so record.message is not refreshed.
+    def emit(self, record):
+        print("sink:", record.getMessage())
+
+
+def redact(record):
+    # Rewrites args as well as msg: a filter that rewrites only args leaves the same stale message.
+    record.msg, record.args = "token %s", ("<redacted>",)
+    return True
+
+
+log = logging.getLogger("app")
+log.propagate = False
+sink = Sink()
+sink.addFilter(redact)
+if sys.argv[1] == "queue":
+    q = queue.Queue()
+    log.addHandler(handlers.QueueHandler(q))
+    listener = handlers.QueueListener(q, sink)
+    listener.start()
+    log.warning("token %s", "s3cret")
+    listener.stop()
+else:
+    # A QueueHandler beside a direct handler: its formatting leaves message on the original record.
+    log.addHandler(handlers.QueueHandler(queue.Queue()))
+    log.addHandler(sink)
+    log.warning("token %s", "s3cret")
+'''
+
+
+@pytest.mark.parametrize("python", PYTHONS)
+@pytest.mark.parametrize("mode", ["queue", "beside"])
+def test_a_redaction_behind_a_queue_handler_is_kept_redacted(app, python, mode):
+    # The QueueHandler formats the record first; the message it left must not be kept as this handler's.
+    out = case_unchanged(app, QUEUED_REDACTION, mode, python=python)
+    assert out.stdout == "sink: token <redacted>\n"
+    assert kept(app, "message") == [("token <redacted>",)]
+
+
 THREADS = '''\
 import logging
 import threading
