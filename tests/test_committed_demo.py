@@ -2,6 +2,7 @@
 gate, its store rebuilds to the same rows from its raw files, and its recorded evaluation
 replays with no model key."""
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,6 +14,7 @@ import relate
 from echtpy import ask, cli, demo, evaluate, schema
 
 DEMO = Path(__file__).resolve().parents[1] / "demo"
+README = DEMO.parent / "README.md"
 SECRET_ENV = "ECHTPY_TEST_SECRET"
 SECRET = "hunt-for-this-value-0123456789-abcdefghij"  # stands in for the model key
 KEY_SHAPED = "sk-ant-api03-" + "Zq7x" * 24  # the shape of a key, and not one
@@ -140,3 +142,36 @@ def test_the_recorded_evaluation_replays_with_no_key(clone, capsys):
     assert [r["recorded"] for r in rep["runs"]] == [True] * (len(questions) * len(ask.TOOLSETS))
     assert rep["replay"]["queries"] > 0 and rep["replay"]["same"] == rep["replay"]["queries"]
     assert {s["missing"] for s in rep["by_toolset"].values()} == {0}
+
+
+def test_the_readme_forward_query_gives_the_two_commits():
+    # The README prints this query's rows: they must be what the committed store gives.
+    readme = README.read_text(encoding="utf-8")
+    block = re.search(r'```\nrelate query --database demo/\.echtpy/links\.rl --read-only "([^"]*task_59ee4c9e[^"]*)"\n```',
+                      readme)
+    assert block, "no forward query in README.md"
+    g = relate.connect(str(DEMO / ".echtpy" / "links.rl"), read_only=True)
+    try:
+        rows = g.execute(block.group(1)).fetchall()
+    finally:
+        g.close()
+    assert rows == [
+        {"speaker": "Dana", "second": 23.0, "commit": "4a4f7e9", "session": "895b3fa1", "rule": "commit_call_window",
+         "files": ["invoices.json", "tally/invoice.py", "tests/test_invoice.py"], "errors": 2},
+        {"speaker": "Dana", "second": 23.0, "commit": "5e5844c", "session": "aedda6d9", "rule": "commit_call_window",
+         "files": ["tally/invoice.py", "tests/test_invoice.py"], "errors": 0}]
+    for r in rows:
+        # As the relate command line prints a row.
+        printed = ",".join([*(str(v) for v in list(r.values())[:5]), json.dumps(r["files"], separators=(",", ":")),
+                            str(r["errors"])])
+        assert f"\n  {printed}\n" in readme, printed
+
+
+def test_the_readme_says_the_demo_has_no_log_records():
+    # A guard on a published claim: if a new recording brings log records, the README must change too.
+    con = duckdb.connect()
+    try:
+        rows = con.execute(f"SELECT count(*) FROM '{DEMO / '.echtpy/tables/logs.parquet'}'").fetchall()[0][0]
+    finally:
+        con.close()
+    assert rows == 0 and "The committed demo holds no log records" in README.read_text(encoding="utf-8")

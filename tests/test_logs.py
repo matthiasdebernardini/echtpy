@@ -1,12 +1,17 @@
 """The app's log records into the logs table, on the invented project's repo."""
 import json
+import re
+import subprocess
 from datetime import datetime
+from pathlib import Path
 
 import duckdb
 import pytest
 
 import fixture
-from echtpy import errors, logs, project, schema
+from echtpy import errors, ingest, logs, project, schema, why
+
+README = Path(__file__).resolve().parents[1] / "README.md"
 
 
 @pytest.fixture
@@ -201,3 +206,53 @@ def test_the_blame_cache_across_chunks_keeps_gits_answer_not_a_rows_verdict(fx, 
     assert {k: r["blame_commit"] for k, r in rows(con).items()} == {
         "log_0000000000000001": None, "log_0000000000000002": fx.commits["C2"],
         "log_0000000000000003": fx.commits["C2"]}
+
+
+# The TypeScript app the README's two lines come from: main.ts:2 calls toMinor, which logs at
+# units.ts:4 and throws at units.ts:5.
+MAIN_TS = 'export function main() {\n  toMinor(5, "XYZ");\n}\n'
+UNITS_TS = """export function toMinor(amount: number, currency: string): number {
+  const decimals = DECIMALS[currency];
+  if (decimals === undefined) {
+    logger.warn(`unknown currency ${currency}`);
+    throw new Error(`unknown currency ${currency}`);
+  }
+  return Math.round(amount * 10 ** decimals);
+}
+"""
+
+
+def test_readme_jsonl_examples_ingest_for_a_non_python_app(tmp_path):
+    # The README promises this format to apps in other languages: its own example must load and blame.
+    section = README.read_text(encoding="utf-8").split("\n### Other languages\n", 1)[1]
+    error_line, log_line = re.search(r"```jsonl\n(.*?)```", section, re.S).group(1).strip().splitlines()
+    repo = tmp_path / "app"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "main.ts").write_text(MAIN_TS, encoding="utf-8")
+    (repo / "src" / "units.ts").write_text(UNITS_TS, encoding="utf-8")
+    git = ["git", "-C", str(repo), "-c", "user.name=Dev", "-c", "user.email=dev@example.com"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "add", "src"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "units"], check=True)
+    sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    (repo / ".echtpy-log").mkdir()
+    (repo / ".echtpy-log" / "errors.jsonl").write_text(error_line.replace('"SHA"', f'"{sha}"') + "\n")
+    (repo / ".echtpy-log" / "logs.jsonl").write_text(log_line.replace('"SHA"', f'"{sha}"') + "\n")
+    (tmp_path / "transcripts").mkdir()
+    proj = project.resolve(repo=repo, transcripts=tmp_path / "transcripts")
+    con = duckdb.connect()
+    try:
+        con.execute(schema.ddl("errors"))
+        con.execute(schema.ddl("logs"))
+        errors.load(con, proj)
+        logs.load(con, proj)
+        err = con.execute("SELECT error_id, file, line, blame_commit FROM errors").fetchall()
+        log = con.execute("SELECT log_id, file, line, blame_commit FROM logs").fetchall()
+    finally:
+        con.close()
+    assert err == [("err_a1b2c3d4e5", "src/units.ts", 5, sha)]
+    assert log == [("log_9f8e7d6c5b4a3921", "src/units.ts", 4, sha)]
+    ingest.run(proj)
+    for engine in ("cypher", "sql"):
+        before = why.answer(proj, "error", engine)["error"]["logged_before"]
+        assert [r["id"] for r in before["records"]] == ["log_9f8e7d6c5b4a3921"], engine
