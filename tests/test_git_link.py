@@ -116,6 +116,30 @@ def test_merge_commit(env):
     assert con.execute("SELECT file FROM commit_files WHERE hash = ?", [side]).fetchall() == [("s.txt",)]
 
 
+def test_control_bytes_in_commit_messages(env):
+    # git allows \x1c-\x1f in messages and paths; only NUL is refused, so only NUL may frame.
+    repo, proj, con = env
+    c1 = commit(repo, "subj \x1f here\n\nbody has \x1e rs byte\nand \x1d gs byte \x1d",
+                BASE, {"p\x1eq.txt": "a\n"})
+    git(repo, "commit", "-q", "--allow-empty", "-m", "empty \x1d", when=BASE + timedelta(hours=1))
+    empty = git(repo, "rev-parse", "HEAD")
+    c3 = commit(repo, "after", BASE + timedelta(hours=2), {"p\x1eq.txt": "a\nb\n", "x.txt": "x\n"})
+    gittables.load(con, proj)
+
+    commits = {r["hash"]: r for r in rows(con, "SELECT hash, subject, body FROM commits")}
+    assert set(commits) == {c1, empty, c3}
+    assert commits[c1]["subject"] == "subj \x1f here"
+    # The trailing \x1d stays: only spaces, tabs and line ends are stripped from a body.
+    assert commits[c1]["body"] == "body has \x1e rs byte\nand \x1d gs byte \x1d"
+    assert commits[empty]["subject"] == "empty \x1d" and commits[empty]["body"] is None
+    files = {(r["hash"], r["file"]): (r["status"], r["additions"], r["deletions"])
+             for r in rows(con, "SELECT * FROM commit_files")}
+    assert files == {
+        (c1, "p\x1eq.txt"): ("A", 1, 0),
+        (c3, "p\x1eq.txt"): ("M", 1, 0), (c3, "x.txt"): ("A", 1, 0),
+    }
+
+
 # --- the commit-to-session rule -----------------------------------------------
 
 def at(minutes: float) -> datetime:
