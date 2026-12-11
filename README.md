@@ -29,9 +29,11 @@ This is an entry for the Relate by Neo4j Hackathon (December 2026). The measured
 
 ## Try it: one command, no key
 
-You need `git` and [`uv`](https://docs.astral.sh/uv/). Clone this repository, then:
+You need `git` and [`uv`](https://docs.astral.sh/uv/). Clone this repository, then run the demo:
 
 ```
+git clone https://github.com/matthiasdebernardini/echtpy
+cd echtpy
 uv run echtpy demo
 ```
 
@@ -186,6 +188,7 @@ The commit, the session, and the prompts in that session up to the commit. The e
 A **single-file store**, opened in embedded mode through the `relate-db` Python package: `.echtpy/links.rl`. The committed one for the demo is `demo/.echtpy/links.rl` (44 KB).
 
 - **One file to ship.** A project's whole linked history is one file that a judge, a colleague or an agent can open with `relate query --database ... --read-only`. No server to start.
+- **Relate capabilities used.** The embedded `relate-db` Python package (`relate.connect`, read-only for every reader) on a single-file store; Cypher path patterns with `OPTIONAL MATCH`, `EXISTS { }` and `UNWIND`; and the `relate` command line, so the same file opens with no Python at all.
 
 Relate allows no reader beside a writer on a single file, so ingest rebuilds the file aside and renames it over the old one, and readers open it read-only. The tables are Parquet files, not one DuckDB file, for the same kind of reason; the rest is in [EVALUATION.md](EVALUATION.md#which-relate-store-mode-and-why).
 
